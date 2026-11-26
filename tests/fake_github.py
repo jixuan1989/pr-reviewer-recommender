@@ -24,11 +24,12 @@ NOT_AN_ARRAY = 'For \'properties/reviewers\', "%s" is not an array.'
 NOT_COLLABORATOR = ("Reviews may only be requested from collaborators. One or more of the users "
                       "or teams you specified is not a collaborator ")   # GitHub's wording, space included
 READ_ONLY = "Resource not accessible by integration"
+HEAD_SHA = "1234567890abcdef1234567890abcdef12345678"   # head commit of the pull request under test
 
 ROUTES = [
-    ("GET", r"^/user$", "user"),
     ("GET", r"^/repos/[^/]+/[^/]+/pulls$", "open_prs"),
     ("GET", r"^/repos/[^/]+/[^/]+/pulls/(\d+)/files$", "pull_files"),
+    ("GET", r"^/repos/[^/]+/[^/]+/pulls/(\d+)/reviews$", "reviews"),
     ("GET", r"^/repos/[^/]+/[^/]+/pulls/(\d+)$", "pull"),
     ("POST", r"^/repos/[^/]+/[^/]+/pulls/(\d+)/requested_reviewers$", "request_reviewers"),
     ("GET", r"^/repos/[^/]+/[^/]+/commits$", "commits"),
@@ -58,14 +59,21 @@ class FakeGitHub:
         self.open_prs: list[dict] = []
         self.comments: list[dict] = []
         self.next_comment_id = 100
+        self.reviews: list[dict] = []                     # {"login", "state"} as the reviews API lists them
         self.token_login = "github-actions"
+        # Called before each read of the files of the pull request: a test changes the pull
+        # request here, as one changes while the action is at work.
+        self.on_files = None
         # failure scripts
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
         self.delete_status = 200
         # (what "<method> <path>" must contain, status, for how many requests)
         self.fail_queue: list[tuple[str, int, int]] = []
-        self.drop_answer = ""        # path substring: the next write to it is done, but not answered
+        self.drop_answer = ""        # path substring: a write to it is done, but not answered
+        self.drop_after = 0          # ... the (drop_after + 1)-th one: those before are answered
+        self.query_status = None     # (text of a GraphQL query) -> status to answer instead, or None
+        self.silent_on_author = False   # comments come back without viewerDidAuthor
         self.requests: list[tuple[str, str, object]] = []  # (method, path, parsed body | None)
 
     # ---------- lifecycle ----------
@@ -80,11 +88,14 @@ class FakeGitHub:
                 fake.requests.append((self.command, self.path, body))
                 status, payload, link = fake.route(self.command, self.path, body)
                 if fake.drop_answer and self.command != "GET" and fake.drop_answer in self.path:
-                    # Carried out, but the client is left without an answer, as
-                    # when the connection drops after GitHub did the work.
-                    fake.drop_answer = ""
-                    self.close_connection = True
-                    return
+                    if fake.drop_after:
+                        fake.drop_after -= 1
+                    else:
+                        # Carried out, but the client is left without an answer, as
+                        # when the connection drops after GitHub did the work.
+                        fake.drop_answer = ""
+                        self.close_connection = True
+                        return
                 data = b"" if status == 204 else json.dumps(payload).encode("utf-8")   # 204 has no body
                 self.send_response(status)
                 if status != 204:
@@ -153,9 +164,6 @@ class FakeGitHub:
             return chunk, f'<{self.base}{parsed.path}?{urlencode(rest)}>; rel="next"'
         return chunk, ""
 
-    def _user(self, m, parsed, query, body):
-        return 200, {"login": self.token_login}, ""
-
     def _pull(self, m, parsed, query, body):
         return 200, {
             "number": self.pull["number"], "state": self.pull.get("state", "open"),
@@ -163,14 +171,21 @@ class FakeGitHub:
             "created_at": self.pull["created_at"], "draft": self.pull.get("draft", False),
             "changed_files": self.pull["changed_files"],
             "base": {"ref": self.pull.get("base_ref", "main")},
+            "head": {"sha": self.pull.get("head_sha", HEAD_SHA)},
             "requested_reviewers": [{"login": r} for r in self.pull["requested_reviewers"]],
         }, ""
 
     def _pull_files(self, m, parsed, query, body):
         number = int(m.group(1))
+        if self.on_files:
+            self.on_files()
         mine = self.pull.get("number", number)   # no PR configured: the caller's is "the" PR
         paths = self.merged_files.get(number, self.pull_files if number == mine else [])
         chunk, link = self._page([{"filename": p} for p in paths], parsed, query)
+        return 200, chunk, link
+
+    def _reviews(self, m, parsed, query, body):
+        chunk, link = self._page(self.reviews, parsed, query)
         return 200, chunk, link
 
     def _open_prs(self, m, parsed, query, body):
@@ -216,39 +231,58 @@ class FakeGitHub:
     def _new_comment(self, m, parsed, query, body):
         if self.comment_status != 200:
             return self.comment_status, _error(self.comment_status, READ_ONLY), ""
-        comment = {"id": self.next_comment_id, "user": self.token_login, "body": body["body"]}
+        comment = {"id": self.next_comment_id, "user": f"{self.token_login}[bot]", "body": body["body"]}
         self.next_comment_id += 1
         self.comments.append(comment)
         return 201, {"id": comment["id"]}, ""
 
-    def _owned(self, login: str) -> bool:
-        """Whether the account behind the token wrote as `login`."""
-        me = self.token_login.lower()
-        return login.lower() in (me, f"{me}[bot]")
-
     def _edit_comment(self, m, parsed, query, body):
+        """As with a token that may write: the comment of any account can be
+        edited — GitHub lets repository writers and the Actions installation
+        moderate comments — and one that is gone answers 404."""
         if self.comment_status != 200:
             return self.comment_status, _error(self.comment_status, READ_ONLY), ""
         for c in self.comments:
             if c["id"] == int(m.group(1)):
-                if not self._owned(c["user"]):        # only its author may edit a comment
-                    return 403, _error(403, "Forbidden"), ""
                 c["body"] = body["body"]
-        return 200, {"id": int(m.group(1))}, ""
+                return 200, {"id": c["id"], "user": {"login": c["user"]}, "body": c["body"]}, ""
+        return 404, _error(404, "Not Found"), ""
 
     def _remove_comment(self, m, parsed, query, body):
         if self.delete_status != 200:
             return self.delete_status, _error(self.delete_status, READ_ONLY), ""
-        self.comments = [c for c in self.comments if c["id"] != int(m.group(1))]
-        return 204, None, ""
+        for i, c in enumerate(self.comments):
+            if c["id"] == int(m.group(1)):
+                del self.comments[i]
+                return 204, None, ""
+        return 404, _error(404, "Not Found"), ""
 
     def _graphql(self, m, parsed, query, body):
-        start = int(body.get("cursor") or 0)
-        pull_requests = {
-            "pageInfo": {"endCursor": str(start + 50), "hasNextPage": start + 50 < len(self.merged)},
-            "nodes": self.merged[start: start + 50],     # 50 per page, as the query asks
-        }
-        return 200, {"data": {"repository": {"pullRequests": pull_requests}}}, ""
+        text = body.get("query", "")
+        if self.query_status and (status := self.query_status(text)):
+            return status, _error(status, f"injected {status}"), ""
+        repository = {}
+        if "comments(first: 100" in text:
+            # What GitHub says about the author is said for the token that asks.
+            mine = {self.token_login.lower(), f"{self.token_login.lower()}[bot]"}
+            start = int(body.get("after") or 0)
+            nodes = [{"databaseId": c["id"], "body": c["body"], "viewerDidAuthor": c["user"].lower() in mine}
+                     for c in self.comments[start: start + 100]]
+            if self.silent_on_author:
+                for node in nodes:
+                    del node["viewerDidAuthor"]
+            comments = {
+                "pageInfo": {"endCursor": str(start + 100), "hasNextPage": start + 100 < len(self.comments)},
+                "nodes": nodes,
+            }
+            repository["pullRequest"] = {"comments": comments}
+        else:
+            start = int(body.get("cursor") or 0)
+            repository["pullRequests"] = {
+                "pageInfo": {"endCursor": str(start + 50), "hasNextPage": start + 50 < len(self.merged)},
+                "nodes": self.merged[start: start + 50],     # 50 per page, as the query asks
+            }
+        return 200, {"data": {"repository": repository}}, ""
 
 
 def merged_pr(number: int, created: str, author: str, files: list[str],

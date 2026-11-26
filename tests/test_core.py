@@ -274,20 +274,28 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     """action.yml runs on pull_request_target or workflow_run, in a job with a
     write token, and nothing here is exercised by the other tests. Five
     properties are load-bearing and easy to undo with a well-meant edit: the
-    checkout is of the PR's base commit (never the PR head) and, when the event
-    has no `pull_request` field, of the commit the run started from — a commit,
-    so that a job which waited cannot end up on a newer tip of the default
-    branch; it leaves no credentials behind;
-    the checkout action is pinned to a commit; the pull request number can come
-    from an input, for the event that carries no number; and that input wins over the
-    event. Beyond that every input has to reach the action: one that is declared
-    but not passed on would be a knob that silently does nothing, so each
-    environment variable is compared with the one expression it must hold."""
+    checkout is of the PR's base commit, never of the PR head, and on events
+    that carry no pull request it is left to the checkout action, which takes
+    the commit the run started from — a commit, so that a job which waited
+    cannot end up on a newer tip of the default branch; it leaves no
+    credentials behind; the checkout action is pinned to a commit; the pull
+    request number can come from an input, for the event that carries no
+    number; and that input wins over the event. Beyond that every input has to
+    reach the action: one that is declared but not passed on would be a knob
+    that silently does nothing, so each environment variable is compared with
+    the one expression it must hold."""
     text = (Path(__file__).resolve().parents[1] / "action.yml").read_text(encoding="utf-8")
     checkout = re.search(r"^[ \t]*uses:\s*(\S+)", text, flags=re.M)
     assert checkout and re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.group(1))
+    # The PR's base commit and nothing else — no fallback to github.sha. Told a
+    # ref, actions/checkout compares it with the head commit of a fork PR, and
+    # refuses the checkout when it is that commit. On workflow_run github.sha is
+    # the tip of the default branch, which is the head commit of a PR opened
+    # from a fork's copy of the default branch, up to date with it, to a branch
+    # behind it. Told nothing, the checkout takes that very commit on its own,
+    # unchecked.
     assert re.findall(r"^[ \t]*ref:\s*(.+?)\s*$", text, flags=re.M) == [
-        "${{ github.event.pull_request.base.sha || github.sha }}"
+        "${{ github.event.pull_request.base.sha }}"
     ]
     assert re.search(r"^[ \t]*persist-credentials:\s*false\s*$", text, flags=re.M)
     declared = text.split("\ninputs:", 1)[1].split("\nruns:", 1)[0]

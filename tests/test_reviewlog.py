@@ -199,8 +199,13 @@ def test_env_flags_accept_the_usual_spellings(monkeypatch):
 
 # ---------- what the comment says ----------
 
-def _outcome(enabled=True, dry_run=False, requested=(), already=(), failed=()):
-    return action.Requests(enabled, dry_run, list(requested), list(already), list(failed))
+def _outcome(enabled=True, dry_run=False, requested=(), already=(), reviewed=(), asked_before=(), capped=(),
+             failed=(), budget=3, record=None):
+    """`record` is what the comment will say was asked in all; `requested` when left out."""
+    return action.Requests(
+        enabled, dry_run, requested=list(requested), already=list(already), reviewed=list(reviewed),
+        asked_before=list(asked_before), capped=list(capped), failed=list(failed), budget=budget,
+        record=list(requested) if record is None else list(record))
 
 
 def test_comment_reports_review_requests_as_they_happened():
@@ -218,11 +223,47 @@ def test_comment_reports_review_requests_as_they_happened():
     assert foot(_outcome(failed=[("bob", refused), ("carol", refused)])) == [   # one reason: said once
         f"Could not request a review from @bob and @carol ({refused}); "
         "add @bob and @carol in the Reviewers box."]
+    # who was passed over, and why — in the order of the table
+    assert foot(_outcome(requested=["carol"], reviewed=["alice", "bob"])) == [
+        "Reviews requested from @carol. Already reviewed: @alice and @bob."]
+    assert foot(_outcome(already=["alice"], asked_before=["bob"], capped=["carol"], budget=2)) == [
+        "Already requested: @alice. Asked before on this pull request, and not asked again: @bob. "
+        "Not asked, as this action asks at most 2 reviewers per pull request: @carol."]
     assert foot(_outcome(enabled=False, requested=["alice"])) == [
         "No review was requested (`request-reviewers: false`)."]
     assert foot(_outcome(dry_run=True, requested=["alice", "bob"], already=["carol"])) == [
         "Would request reviews from @alice and @bob. Already requested: @carol."]
     assert foot(_outcome(dry_run=True)) == []
+
+
+def test_comment_ends_with_a_record_of_whom_this_action_asked():
+    """Its last line is an HTML comment, which GitHub does not show: whom this
+    action asked on the pull request, before this run and on it. The next run
+    reads it there, as no API keeps it: a review request leaves the pull
+    request when the review comes in."""
+    body = action._render([_candidate("alice", 9.0)], ["java/a"], CFG,
+                          _outcome(requested=["alice"], record=["bob", "alice"]))
+    assert body.endswith("</details>\n\n<!-- pr-reviewer-recommender requested: bob,alice -->")
+    assert action._recorded(body) == ("bob", "alice")
+    assert action._render([_candidate("alice", 9.0)], ["java/a"], CFG, _outcome(enabled=False)).endswith(
+        "</details>\n\n<!-- pr-reviewer-recommender requested: -->")
+
+
+def test_the_record_is_read_from_the_last_line_and_nowhere_else():
+    read = action._recorded
+    head, tail = "<!-- pr-reviewer-recommender requested:", "-->"
+    assert read(f"x\n{head} {tail}") == ()
+    assert read(f"x\n{head} alice,bob-hu_1 {tail}") == ("alice", "bob-hu_1")
+    assert read(f"x\n{head} Alice,BOB {tail}\r\n") == ("alice", "bob")      # as GitHub stores it, or trimmed
+    for not_a_record in (f"x\n{head} alice {tail}\nsaid by hand after it",   # no longer the last line
+                         f"{head} alice,bob, {tail}",                       # not a list of logins
+                         f"{head} alice bob {tail}",
+                         f"{head} alice {tail} and more",
+                         f"{head} @alice {tail}",
+                         "<!-- some other workflow's line -->",
+                         "<!-- pr-reviewer-recommender requested: alice --x>",
+                         "", None):
+        assert read(not_a_record) is None
 
 
 def test_reason_keeps_the_first_sentence_and_the_status():

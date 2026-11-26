@@ -305,6 +305,25 @@ def fetch_pending_reviews(owner: str, name: str, skip: int | None = None) -> dic
     return dict(pending)
 
 
+# A review once given: it may have been dismissed since, by a new commit or by
+# hand, but the reviewer has seen the pull request and was told of it.
+SUBMITTED = (*REVIEW_STATES, "DISMISSED")
+
+
+def submitted_reviewers(owner: str, name: str, pr_number: int | str) -> set[str]:
+    """Lowercase logins of everyone who has submitted a review on the pull
+    request, in any state. A review still being written (PENDING) is not one.
+
+    GitHub takes a reviewer off the list of requested reviewers as soon as they
+    submit: going by that list alone, the next push would request them again.
+    """
+    rows = gh_json_values([
+        "api", "--paginate", f"repos/{owner}/{name}/pulls/{pr_number}/reviews",
+        "--jq", ".[] | {login: .user.login, state}",
+    ])
+    return {(r.get("login") or "").lower() for r in rows if r.get("state") in SUBMITTED}
+
+
 # ---------- identity: git author -> GitHub login ----------
 
 @dataclass

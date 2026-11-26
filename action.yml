@@ -55,14 +55,19 @@ runs:
         # history must be that of the branch the PR targets, and code from the
         # PR must not be checked out at all. It can sit a few commits behind
         # the base branch's current tip.
-        # workflow_run and workflow_dispatch: the event has no pull_request,
-        # so github.sha is taken, the commit the run started from — on
-        # workflow_run the last commit of the default branch, the only branch
-        # such a workflow may check out, and what a checkout without `ref`
-        # takes as well. A commit, not a branch name: a branch is checked out
-        # at whatever its tip is when the job starts, and the job may have
-        # waited a long time.
-        ref: ${{ github.event.pull_request.base.sha || github.sha }}
+        # Anything else (workflow_run, workflow_dispatch): left out. The
+        # checkout then takes the ref and the commit of the event, which on
+        # workflow_run are the default branch and the commit the run started
+        # from — a commit, not a branch name: a branch is checked out at
+        # whatever its tip is when the job starts, and the job may have waited
+        # a long time. That is the same commit `github.sha` would name, but
+        # named here it can be refused: actions/checkout guards against
+        # checking out the head commit of a fork PR in these events, and that
+        # commit is the default branch's tip for a PR opened from a fork's
+        # copy of the default branch, up to date with it, to a branch behind
+        # it. Left out, the checkout is the event's own, which the guard does
+        # not doubt.
+        ref: ${{ github.event.pull_request.base.sha }}
         # History is read with local git only; the API goes through gh.
         persist-credentials: false
 
