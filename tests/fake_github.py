@@ -147,7 +147,8 @@ class FakeGitHub:
         return 200, {
             "number": self.pull["number"], "user": {"login": self.pull["user"],
                                                      "type": self.pull.get("user_type")},
-            "created_at": self.pull["created_at"], "changed_files": self.pull["changed_files"],
+            "created_at": self.pull["created_at"], "draft": self.pull.get("draft", False),
+            "changed_files": self.pull["changed_files"],
             "requested_reviewers": [{"login": r} for r in self.pull["requested_reviewers"]],
         }, ""
 

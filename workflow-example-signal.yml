@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Usage: for repositories whose owner does not allow pull_request_target (the
+# Apache Software Foundation, from November 2026). Copy this file and
+# workflow-example-workflow-run.yml to .github/workflows/ of the default
+# branch: both are triggered only for workflow files that live there. See
+# "Repositories that do not allow pull_request_target" in README.md.
+name: reviewer-signal
+
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+    # To run again when the PR gets new commits, add synchronize: the comment is edited in
+    # place, and reviewers who were already requested stay requested.
+
+# The definition that runs is taken from the pull request, so the PR that
+# triggers it may have changed this file. It therefore gets nothing: no token,
+# no checkout, and one echo. Its only purpose is to complete.
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "reviewer-recommend runs when this workflow completes"

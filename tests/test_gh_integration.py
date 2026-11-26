@@ -429,6 +429,16 @@ def test_action_ignores_pull_requests_opened_by_bots(scenario, user, kind):
     assert _no_writes(scenario) == [] and scenario.comments == []
 
 
+def test_action_leaves_a_draft_alone_until_it_is_ready(scenario, capsys):
+    """A workflow_run workflow has no trustworthy draft flag in its event, so
+    the action reads it from the pull request itself and stops there."""
+    scenario.pull["draft"] = True
+    assert action.main() == 0
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    assert scenario.calls("GET", "/files") == []            # nothing else was even read
+    assert "a draft, nothing to recommend" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("name, value", [("PR_NUMBER", "abc"), ("TOP_N", "three"),
                                          ("REQUEST_REVIEWERS", "maybe"), ("WINDOW_DAYS", "0")])
 def test_action_rejects_malformed_input(monkeypatch, capsys, name, value):

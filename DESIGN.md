@@ -7,16 +7,18 @@
 ## 1. 数据流
 
 ```
-pull_request_target: opened / ready_for_review（可选 synchronize）
-  │   workflow 文件必须在默认分支上，否则这个事件不会触发
+触发，二选一（workflow 文件都必须在默认分支上，否则事件不会触发）：
+  A. pull_request_target: opened / ready_for_review（可选 synchronize）
+  B. workflow_run（§12.2）：先由 pull_request 触发的 signal workflow 跑完——它没有权限、不检出、
+     只 echo——再由它触发带写权限的 workflow。ASF 的仓库只允许这一种。
   └─ composite action
-      ├─ checkout PR 的 base 提交（fetch-depth: 0，不保留凭据）
+      ├─ checkout（fetch-depth: 0，不保留凭据）：A 检出 PR 的 base 提交，B 检出默认分支
       │     不检出、也不运行 PR 里的代码
-      ├─ REST：PR 作者、创建时间、完整文件列表（超过 100 个文件时翻页）
+      ├─ REST：PR 作者、创建时间、是否 draft、完整文件列表（超过 100 个文件时翻页）
       ├─ 模块解析：变更文件 → 模块集合 M（最长前缀匹配）
       ├─ 信号采集（参考时间 = PR 创建时刻；窗口 365 天）
-      │   ├─ git log（本地，base 提交的历史，--no-merges）：commit 作者 × 模块，时间衰减
-      │   ├─ REST commits?sha=<base 提交>：git 作者邮箱 → GitHub 账号
+      │   ├─ git log（本地，检出提交的历史，--no-merges）：commit 作者 × 模块，时间衰减
+      │   ├─ REST commits?sha=<检出提交>：git 作者邮箱 → GitHub 账号
       │   ├─ GraphQL：最近 100 个已合并 PR 的 review 记录 × 模块，时间衰减
       │   └─ REST：当前打开的 PR 上各人被请求、尚未完成的 review 数（负载）
       ├─ 打分 + 过滤
@@ -27,6 +29,9 @@ pull_request_target: opened / ready_for_review（可选 synchronize）
 为什么是 `pull_request_target`：从 fork 发来的 PR 在 `pull_request` 事件下拿到的是只读的
 `GITHUB_TOKEN`，写评论会 403。两个仓库合并过的 PR 多数来自 fork（§6），这是常态而不是特例。
 代价是它以默认分支的上下文、带写权限运行，所以 action 只读 base 提交，并把 PR 数据当数据看。
+
+ASF 自己的 GitHub Actions 政策不允许在持有 token 的 workflow 里用这个事件，所以对这两个仓库，
+能部署的其实是写法 B（§12.2）：信任边界相同，只是把「不可信的触发」和「带写权限的工作」拆进了两个 workflow。
 
 ## 2. 模块解析（modules.py）
 
@@ -309,6 +314,12 @@ tsfile 用 action 的语料量（`--scan-prs 100 --max-prs 50`）：16 个 PR，
 - **三件事没在真实 GitHub 上跑过**（§9 末尾），都只有集成测试覆盖。
 - **本地 action 形态要求 base 分支上已经有 action 目录**。在 action 加入之前切出去的发布分支没有它，
   这些分支上的 PR 要用远程形态。iotdb 有 26% 的 PR 打到非默认分支。
+- **`workflow_run` 写法下历史一律取自默认分支**（§12.2）：打到发布分支的 PR 也按默认分支的历史推荐；
+  `pull_request_target` 下读的则是 PR 的 base 分支。
+- **`workflow_run` 写法下，推荐取决于 PR 自己的 workflow 跑不跑**（§12.2）：signal 不跑，特权 workflow 就不触发。
+  iotdb 上多数 fork PR 不用等；少数要等批准，推荐也跟着等几分钟到十几小时；还有一部分 fork PR 在当前 head
+  提交上没有任何 workflow 运行记录（原因没有查明），这种 PR 在这种写法下得不到推荐。`pull_request_target`
+  不受批准影响，这是它相对 `workflow_run` 的一处实打实的优势。
 - **回测的简化**：历史统一从默认分支的克隆里读，模块图和依赖图取自克隆 HEAD，负载信号不回溯（§5）。
   对打到发布分支的 PR，action 实际读的是 base 分支的历史，与此略有差别，差别大小没有量化。
 - **按时间戳防泄漏有其边界**：提交按 committer date 截断，squash / rebase 合入的提交在合并前不可见；
@@ -333,9 +344,10 @@ tsfile 用 action 的语料量（`--scan-prs 100 --max-prs 50`）：16 个 PR，
 | 7 | 耦合加分泄漏到没触及的模块；大 PR 文件列表被截断在 100 个；评论列表不分页；按集合迭代导致评论不稳定；`distribution` 模块被吞；locale 依赖运行环境 | 排名与评论文案不确定或出错 | 逐项修复；多哈希种子的确定性回归测试 | 单测 |
 | 8 | action 在 `pull_request_target` 下检出的是默认分支 | 打到非默认分支的 PR 读错历史 | 检出 `base.sha`、`persist-credentials: false`；README 与示例 workflow 改为 `pull_request_target`；action 内部的 `actions/checkout` 固定到提交 SHA（带写权限的 job 里不该有可变的代码来源） | 真实 GitHub 的运行日志 |
 
-测试：94 个。其中一组用真实的 `gh` CLI 对着进程内的假 GitHub 跑完整的 action 流程，
+测试：108 个。其中一组用真实的 `gh` CLI 对着进程内的假 GitHub 跑完整的 action 流程，
 覆盖请求 reviewer 的成功、已被请求、失败三种结果和评论的新建与就地更新；另一个测试守着 `action.yml` 里
-与权限有关的几项（只检出 base 提交、不保留凭据、checkout 固定到提交 SHA、每个输入都接到了环境变量上）。
+与权限有关的几项（只检出 base 一侧、不保留凭据、checkout 固定到提交 SHA、每个输入都接到了环境变量上）；
+还有一组守着 `workflow_run` 写法的两个 workflow 文件（§12.2），并用替身 `gh` 在 `bash -e` 下真的执行查找 PR 的那段脚本。
 
 ### 12.1 2026-11-26 补充：评论改为英文
 
@@ -349,3 +361,62 @@ tsfile 用 action 的语料量（`--scan-prs 100 --max-prs 50`）：16 个 PR，
 - README 里的评论样例由测试对着代码输出逐字比对（`test_readme_shows_what_the_action_renders`），
   改了渲染代码而忘了改文档会让测试失败。
 - 这一版在 2026-11-26 于真实 GitHub 上跑过，记录见 §9 末尾。
+
+### 12.2 2026-11-26 补充：`workflow_run` 写法（ASF 仓库不允许 `pull_request_target`）
+
+ASF 的 GitHub Actions 政策（https://infra.apache.org/github-actions-policy.html）规定：不得在导出 `GITHUB_TOKEN`
+等凭据的 action 上使用 `pull_request_target`，并写明「From November 2026, the pull_request_target trigger is
+disabled for ASF repositories」。所以在此之前的东西原样部署不到 apache/iotdb、apache/tsfile。政策给的替代写法是把
+工作拆成两个 workflow，都放在默认分支上，`workflow-example-signal.yml` 和 `workflow-example-workflow-run.yml` 就是它们：
+
+- **signal workflow**：`pull_request` 触发，`permissions: {}`，不检出任何东西，只跑一个 echo，跑完即止。
+  它的定义取自触发它的 PR，所以 PR 作者可以改它——它什么都不持有，改了也拿不到什么。
+- **特权 workflow**：`workflow_run` 触发，GitHub 只从默认分支运行它，可以持有写 token（job 级
+  `contents: read`、`pull-requests: write`，顶层 `permissions: {}`）。事件里只取三个字段：`event`、`conclusion`
+  用来决定跑不跑，`head_sha` 用来找 PR——它由 GitHub 设置，PR 伪造不了，经 `env:` 进 shell，先校验是 40 位
+  十六进制再用；PR 本身通过 API 按这个提交查找。没有任何事件值被插进 `run:` 脚本。
+
+形态定为**远程 action**，钉到完整提交 SHA（ASF 要求外部 action 钉到项目评审过的提交）。
+
+action 一侧的改动：
+
+- 新增可选输入 `pull-request-number`：`workflow_run` 事件里没有 PR，只能由 workflow 传入；不传时仍取事件里的
+  PR 号（`inputs.pull-request-number || github.event.pull_request.number`）。Python 入口本来就只靠
+  `GITHUB_REPOSITORY` + `PR_NUMBER`，没有改。
+- checkout 的 `ref` 改为 `github.event.pull_request.base.sha || github.ref`：`pull_request_target` 下仍是 PR 的
+  base 提交；`workflow_run` 下事件里没有 PR，落到默认分支——也是这种 workflow 唯一允许检出的分支。
+- draft 判断挪进 action（读 API 的 `draft` 字段，命中就退出、什么都不写）。signal workflow 里的 draft 标志来自
+  PR 自己，不可信；在此之前只靠 workflow 的 `if: github.event.pull_request.draft == false`。
+
+行为上的变化：
+
+- 打到非默认分支的 PR 也按默认分支的历史推荐。iotdb 有 26% 的 PR 打到非默认分支。
+- 推荐取决于 PR 自己的 workflow 跑不跑。要等批准才跑 workflow 的 fork PR，推荐也要等批准之后：signal 不跑，
+  `workflow_run` 就不触发；当前 head 提交上没有任何 workflow 运行记录的 fork PR（iotdb 上有，见下）则得不到推荐。
+  `pull_request_target` 不受批准影响，这是它相对 `workflow_run` 的一处实打实的优势。
+- 查找 PR 用 GitHub 的搜索（`gh pr list --search <sha>`，政策示例的写法）。本想换成不依赖搜索索引的
+  「按提交列出关联 PR」接口（`GET /commits/<sha>/pulls`），在 apache/iotdb 上实测不行：打开的 PR 里，同仓分支的
+  20/20 返回，**来自 fork 的 0/20 返回**（都是空数组）；搜索两种都是 20/20。已关闭的 fork PR
+  另测 12 个：该接口返回 9 个（没返回的 3 个都未合并），搜索返回 11 个。
+
+查找 PR 的那段脚本相对政策示例有两处改动：
+
+- **去掉 `| head -n1` 管道**，改由 jq 取第一个结果。`run:` 不写 `shell:` 时 GitHub 用的是 `bash -e`，没有 pipefail：
+  `gh … | head -n1` 在查询失败时这一步照样成功、PR 号为空，与「作者又 push 了」无法区分，推荐就这样静默跳过。
+  现在查询失败会让这一步失败。把政策原文的那三行换进示例文件跑测试可以复现：这一步以退出码 0 结束，PR 号为空。
+- **空结果时隔 10 秒再查，最多三次**。signal 几秒就跑完，查找发生在事件之后十几到几十秒，搜索索引未必已经列出
+  这个提交；而空结果本身也是「作者又 push 了」的正常情形，所以多问两次的代价只是这种情形下多等 20 秒。
+  2026-11-26 在四个繁忙的公开仓库（NixOS/nixpkgs、microsoft/vscode、home-assistant/core、apache/arrow）上只读
+  监视了 12 分钟里的 7 个新开 PR：第一次检查（PR 打开后 7–32 秒）时搜索全部找得到，没有测到延迟。
+  重试是保险，不是实测出来的必要条件。
+
+部署相关的事实（2026-11-26 实测）：
+
+- `pull_request_target` 在 ASF 仓库里技术上还没全停：当天 kafka、lucene、superset、camel、beam 等仓库仍有该事件的
+  运行。iotdb 的 18 个 workflow 都不用它，最后一个（`greetings.yml`）在 2026-02-24 被删。
+- iotdb 最近 120 个打开的 PR 里，来自 fork 且作者非成员的 46 个：29 个 CI 立刻开跑，8 个等了 10 分钟到 14 小时，
+  9 个没有运行记录。「要等批准」的设置项需要 admin 权限才看得到。
+- iotdb 全量检出在 runner 上约 22–28 秒（取自它自己的 workflow），有 321 个打开的 PR。
+
+核对政策页面时踩的坑：网页阅读器的 Markdown 转换把「A safer replacement for pull_request_target」整节丢了，
+一度以为之前看到的条文是编造的。这类条文要以 curl 取回的原始 HTML 为准。

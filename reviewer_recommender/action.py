@@ -9,9 +9,13 @@ Environment (set by the composite action, see action.yml):
   REQUEST_REVIEWERS   "false" -> comment only (default: also request reviewers)
   DRY_RUN             "true"  -> print everything, write nothing
 
-Only the base-branch checkout is read from disk and pull request data is
-treated as data, so the action is safe on `pull_request_target` (code from the
-PR is never run).
+The pull request is looked up through the API by its number, so the action
+fits any trigger whose workflow can pass one (`pull_request_target` takes it
+from the event, `workflow_run` finds it first). Only the base branch is read
+from disk (the PR's base commit on `pull_request_target`, the default branch on
+`workflow_run`) and pull request data is treated as data, so code from the PR
+is never run. Drafts are left alone: they get their recommendation when they
+are marked ready for review.
 
 Modes:
   dry-run                  print the comment and who would be requested
@@ -105,6 +109,9 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
     if author and is_bot_account({"login": author, "type": pr["authorType"]}, cfg):
         print(f"PR #{pr_number}: opened by a bot (@{author}), nothing to recommend")
         return 0
+    if pr["draft"]:
+        print(f"PR #{pr_number}: a draft, nothing to recommend until it is marked ready for review")
+        return 0
     ref = parse_time(pr["createdAt"])
 
     files = pr_files(owner, name, pr_number)
@@ -187,7 +194,8 @@ def _hint(err: GhError) -> str:
         return (
             "the token was not allowed to do this. On PRs opened from a fork, GITHUB_TOKEN is "
             "read-only while the workflow runs on `pull_request`: trigger it on "
-            "`pull_request_target` instead, or pass a PAT / GitHub App token (README, "
+            "`pull_request_target` instead (or on `workflow_run`, where the owner of the "
+            "repository does not allow that), or pass a PAT / GitHub App token (README, "
             "\"Usage as a GitHub Action\"). Otherwise check the token has pull-requests: write."
         )
     return ""
@@ -196,17 +204,19 @@ def _hint(err: GhError) -> str:
 # ---------- pull request ----------
 
 def _pr_info(owner: str, name: str, pr_number: int) -> dict:
-    """author, createdAt, changedFiles and the reviewers already requested."""
+    """author, createdAt, draft, changedFiles and the reviewers already requested."""
     data = gh_json([
         "api", f"repos/{owner}/{name}/pulls/{pr_number}", "--jq",
         "{author: .user.login, authorType: .user.type, createdAt: .created_at,"
-        " changedFiles: .changed_files, reviewers: [.requested_reviewers[]?.login]}",
+        " draft: .draft, changedFiles: .changed_files,"
+        " reviewers: [.requested_reviewers[]?.login]}",
     ])
     reviewers = {r.lower() for r in data.get("reviewers") or [] if r}
     return {
         "author": (data.get("author") or "").lower(),
         "authorType": data.get("authorType"),
         "createdAt": data["createdAt"],
+        "draft": bool(data.get("draft")),
         "changedFiles": data.get("changedFiles") or 0,
         "reviewers": reviewers,
     }

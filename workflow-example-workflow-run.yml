@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# Usage: for repositories whose owner does not allow pull_request_target (the
+# Apache Software Foundation, from November 2026). Goes with
+# workflow-example-signal.yml; `workflows:` below is the `name:` of that file.
+# See "Repositories that do not allow pull_request_target" in README.md.
+name: reviewer-recommend
+
+on:
+  workflow_run:
+    workflows: ["reviewer-signal"]
+    types: [completed]
+
+# Nothing at the top level: the job below asks for what it needs.
+permissions: {}
+
+jobs:
+  recommend:
+    # Only a run of the signal workflow that a pull request started, and that
+    # finished normally, gets a recommendation.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # This workflow always runs from the default branch, with a token that can
+      # write, and the pull request may come from anybody: nothing from the pull
+      # request may be checked out or run here. The event contributes one value,
+      # the head commit, which GitHub sets and a pull request cannot forge. It
+      # reaches the shell through env: and is checked before it is used; the
+      # pull request itself is looked up through the API.
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head sha is not a commit SHA"; exit 1; }
+          # Also finds a pull request from a fork. An empty result is normal: the
+          # author pushed again, so the head of the pull request has moved on.
+          # The search index can take a moment to list a pull request that was
+          # just opened, so ask three times before concluding that. A query that
+          # fails fails this step: it must not read as "no pull request".
+          PR=
+          for attempt in 1 2 3; do
+            [ "$attempt" = 1 ] || sleep 10
+            PR=$(gh pr list -R "$REPO" --state open --search "$HEAD_SHA" \
+              --json number,headRefOid \
+              --jq "[.[] | select(.headRefOid == \"$HEAD_SHA\")][0].number // empty")
+            [ -n "$PR" ] && break
+          done
+          [ -n "$PR" ] || echo "no open pull request with head $HEAD_SHA: nothing to recommend"
+          echo "number=$PR" >> "$GITHUB_OUTPUT"
+
+      # Remote action: replace OWNER with the repository owner and pin the full
+      # commit SHA, which the project has to review. The action checks out the
+      # default branch itself and reads the pull request through the API.
+      - if: steps.pr.outputs.number != ''
+        uses: OWNER/pr-reviewer-recommender@FULL_COMMIT_SHA
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pull-request-number: ${{ steps.pr.outputs.number }}
+          # top-n: '3'                  # how many reviewers to recommend and request (at least 2)
+          # request-reviewers: 'false'  # post the comment only
+          # dry-run: 'true'             # print to the log only; write nothing
