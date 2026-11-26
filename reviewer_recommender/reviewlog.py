@@ -313,6 +313,7 @@ SUBMITTED = (*REVIEW_STATES, "DISMISSED")
 def submitted_reviewers(owner: str, name: str, pr_number: int | str) -> set[str]:
     """Lowercase logins of everyone who has submitted a review on the pull
     request, in any state. A review still being written (PENDING) is not one.
+    A review of an account that is gone names nobody.
 
     GitHub takes a reviewer off the list of requested reviewers as soon as they
     submit: going by that list alone, the next push would request them again.
@@ -321,7 +322,12 @@ def submitted_reviewers(owner: str, name: str, pr_number: int | str) -> set[str]
         "api", "--paginate", f"repos/{owner}/{name}/pulls/{pr_number}/reviews",
         "--jq", ".[] | {login: .user.login, state}",
     ])
-    return {(r.get("login") or "").lower() for r in rows if r.get("state") in SUBMITTED}
+    out = set()
+    for row in rows:
+        login = (row.get("login") or "").lower()
+        if login and row.get("state") in SUBMITTED:
+            out.add(login)
+    return out
 
 
 # ---------- identity: git author -> GitHub login ----------

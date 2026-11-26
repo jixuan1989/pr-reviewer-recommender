@@ -256,17 +256,19 @@ def test_our_comments_are_told_by_github_s_answer_and_by_the_record(fake_gh, cap
         {"id": 5, "user": author, "body": action.OLD_MARKERS[0] + "\n旧内容"},
         {"id": 6, "user": author, "body": MARKER + "\nunder our title, without a record"},
         {"id": 7, "user": author, "body": MARKER + "\nthe record not at the end\n\n" + record("dave") + "\nsaid by hand"},
+        # under the title an earlier version used: a record at its end does not make it this action's
+        {"id": 8, "user": author, "body": action.OLD_MARKERS[0] + "\n旧内容\n\n" + record("dave")},
     ]
     ours = action._our_comments(OWNER, NAME, NUMBER)
-    assert [(c.id, c.requested) for c in ours] == [(2, ("alice", "bobhu"))]   # the 122nd comment; oldest first
+    assert [(c.id, c.requested) for c in ours] == [(2, ("alice", "bobhu"))]   # the 123rd comment; oldest first
     assert ours[0].body.startswith(MARKER)
     out = capsys.readouterr().out
-    for said in (5, 6, 7):   # the token's and under our title, but no record where this action puts it
-        assert f"note: comment {said} is under the title of this action but has no record of this " \
-            "action in it: left alone" in out
+    for said in (5, 6, 7, 8):   # the token's, but not known to be this action's
+        assert f"note: comment {said} is under a title of this action but is not known to be this " \
+            "action's: left alone" in out
     assert "note: comment 1" not in out and "note: comment 3" not in out and "note: comment 4" not in out
     first, second = [body for _, body in fake_gh.calls("POST", "graphql")]
-    assert len(fake_gh.calls("POST", "graphql")) == 2       # 127 comments, 100 on a page
+    assert len(fake_gh.calls("POST", "graphql")) == 2       # 128 comments, 100 on a page
     assert (first["owner"], first["name"], first["number"]) == (OWNER, NAME, NUMBER) and "after" not in first
     assert second["after"] == "100" and "viewerDidAuthor" in first["query"]
 
@@ -279,6 +281,25 @@ def test_our_comments_fails_rather_than_guesses_when_github_does_not_say_who_wro
     with pytest.raises(GhError) as info:
         action._our_comments(OWNER, NAME, NUMBER)
     assert "the answer on the comments of pull request 7 has no viewerDidAuthor" in str(info.value)
+
+
+def test_our_comments_fails_rather_than_reads_the_same_page_over_and_over(monkeypatch):
+    """A page that says there is a next one and does not say where it starts.
+    Asked again from nowhere, the API would answer this same page."""
+    asked = []
+
+    def a_page(args):
+        asked.append(args)
+        assert len(asked) < 3, "the same page was asked for a third time"   # a loop, not an answer
+
+        return {"data": {"repository": {"pullRequest": {"comments": {
+            "pageInfo": {"hasNextPage": True, "endCursor": ""}, "nodes": []}}}}}
+
+    monkeypatch.setattr(action, "gh_json", a_page)
+    with pytest.raises(GhError) as info:
+        action._our_comments(OWNER, NAME, NUMBER)
+    assert "the comments of pull request 7 do not say where the next page is" in str(info.value)
+    assert len(asked) == 1
 
 
 # ---------- the action, end to end ----------
@@ -429,6 +450,106 @@ def test_action_reports_requests_that_failed(scenario):
     assert body.endswith("\n" + record("alice", "carol"))   # BobHu was not asked: he is not on the record
 
 
+@pytest.mark.parametrize("top_n, asked", [(3, ORDER), (4, ORDER + ["frank"])])
+def test_action_lets_nobody_take_the_place_of_a_reviewer_who_was_refused(scenario, monkeypatch, top_n, asked):
+    """The next in the ranking is not asked in the place of one GitHub refused,
+    and is not named either: the recommendations were made before. The one
+    refused takes no place in the record, so a later run has a place to give,
+    to whoever ranks high enough then. With `top-n` 4 the fourth is asked for
+    his own sake: he is a candidate, only not among the three."""
+    repo = Path(os.environ["GITHUB_WORKSPACE"])
+    for i in range(2):
+        _commit(repo, "frank", "frank@x", f"java/a/frank-{i}.java")   # below carol: fourth
+    scenario.commits_by_ref[head_commit(repo)] = scenario.commits + [
+        {"login": "frank", "email": "frank@x", "date": "2026-10-01T00:00:00Z"}]
+    monkeypatch.setenv("TOP_N", str(top_n))
+    scenario.reject_reviewers = {"bobhu": 422}
+    assert action.main() == 0
+    assert [body["reviewers"][0] for _, body in scenario.calls("POST", "requested_reviewers")] == asked
+    body = scenario.comments[0]["body"]
+    assert _reviewers(body) == [f"@{login}" if login != "bobhu" else "@BobHu" for login in asked]
+    assert "Could not request a review from @BobHu" in body
+    assert body.endswith("\n" + record(*[login for login in asked if login != "bobhu"]))
+
+
+def test_action_does_not_ask_twice_when_the_answer_to_a_review_request_was_lost(scenario, capsys):
+    """GitHub made the request and the answer never arrived. Sent again blind,
+    the person would be asked — and told — once more; so the list of requested
+    reviewers is read first, and the person is on it. GitHub lists a login as
+    its owner spells it, whatever case it was asked in: compared as spelled,
+    the person would not be found and asked again."""
+    scenario.drop_answer = "requested_reviewers"
+    scenario.requested_as = {"alice": "Alice", "bobhu": "BobHu", "carol": "Carol"}
+    assert action.main() == 0
+    assert [body for _, body in scenario.calls("POST", "requested_reviewers")] == \
+        [{"reviewers": [login]} for login in ORDER]          # each asked once
+    assert scenario.pull["requested_reviewers"] == ORDER
+    assert REQUESTED in scenario.comments[0]["body"]
+    assert scenario.comments[0]["body"].endswith("\n" + record("alice", "bobhu", "carol"))
+    assert ("note: the answer to the review request for @alice was lost; GitHub lists them as requested"
+            in capsys.readouterr().out)
+
+
+def test_action_asks_again_when_a_review_request_did_not_land(scenario, monkeypatch):
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.fail_queue.append(("requested_reviewers", 502, 1))   # the first try, for alice: not carried out
+    assert action.main() == 0
+    assert [body["reviewers"][0] for _, body in scenario.calls("POST", "requested_reviewers")] == \
+        ["alice", "alice", "bobhu", "carol"]
+    assert scenario.pull["requested_reviewers"] == ORDER and REQUESTED in scenario.comments[0]["body"]
+
+
+def test_action_reports_a_review_request_that_never_landed(scenario, monkeypatch):
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.fail_queue.append(("requested_reviewers", 502, 3))
+    assert action.main() == 0
+    assert len(scenario.calls("POST", "requested_reviewers")) == 3 + 2   # alice three times, then the others
+    assert scenario.pull["requested_reviewers"] == ["bobhu", "carol"]
+    body = scenario.comments[0]["body"]
+    assert "Could not request a review from @alice (injected 502 (HTTP 502)); add @alice in the Reviewers box." in body
+    assert body.endswith("\n" + record("bobhu", "carol"))
+
+
+def test_action_fails_when_it_cannot_tell_whether_a_review_request_landed(scenario, monkeypatch, capsys):
+    """The request got no answer that settles it, and the list of requested
+    reviewers cannot be read: not known either way, so the request is not
+    repeated and nothing is claimed. The run fails on that; the next run finds
+    the person on the list, or asks then."""
+    scenario.fail_queue.append(("requested_reviewers", 502, 1))
+
+    def unreadable(*_):
+        raise GhError(["api", "pulls"], "connection reset by peer")
+
+    monkeypatch.setattr(action, "_requested", unreadable)
+    assert action.main() == 1
+    assert len(scenario.calls("POST", "requested_reviewers")) == 1
+    assert scenario.comments == [] and scenario.pull["requested_reviewers"] == []
+    out, err = capsys.readouterr()
+    assert ("review request for @alice: it is not known whether the request landed, and the list of requested "
+            "reviewers could not be read to tell (connection reset by peer)") in err
+    assert "on this run from" not in err          # nobody was asked before that one: nobody to name
+
+
+def test_action_says_whom_it_asked_when_it_cannot_tell_whether_a_request_landed(scenario, monkeypatch, capsys):
+    """As above, on the second request: the first was made, and no comment
+    follows to record it. The log names the one known to be asked; the one in
+    doubt is named by the error."""
+    scenario.drop_answer, scenario.drop_after = "requested_reviewers", 1
+
+    def unreadable(*_):
+        raise GhError(["api", "pulls"], "connection reset by peer")
+
+    monkeypatch.setattr(action, "_requested", unreadable)
+    assert action.main() == 1
+    assert len(scenario.calls("POST", "requested_reviewers")) == 2
+    assert scenario.comments == []
+    out, err = capsys.readouterr()
+    assert ("note: reviews were requested on this run from @alice; they are on no record, and the next run "
+            "finds them on the pull request's list of requested reviewers") in err
+    assert "review request for @bobhu: it is not known whether the request landed" in err
+    assert "on this run from" not in out
+
+
 def test_action_exits_nonzero_when_the_comment_cannot_be_posted(scenario, capsys):
     scenario.comment_status = 403                   # e.g. a fork PR on `pull_request`
     scenario.reject_reviewers = dict.fromkeys(ORDER, 403)
@@ -438,6 +559,16 @@ def test_action_exits_nonzero_when_the_comment_cannot_be_posted(scenario, capsys
     assert scenario.comments == []
     # A refusal is an answer, not a lost one: asked once.
     assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
+
+
+def test_action_says_whom_it_asked_when_the_comment_cannot_be_posted(scenario, capsys):
+    """The reviewers asked for are on no record once the comment that would
+    have carried the record is not posted. The log names them."""
+    scenario.comment_status = 403
+    assert action.main() == 1
+    assert ("note: reviews were requested on this run from @alice, @bobhu and @carol; they are on no record, "
+            "and the next run finds them on the pull request's list of requested reviewers"
+            in capsys.readouterr().err)
 
 
 def test_action_comment_only_mode(scenario, monkeypatch):
@@ -459,6 +590,8 @@ def test_action_dry_run_writes_nothing(scenario, monkeypatch, capsys):
     assert _no_writes(scenario) == [] and scenario.comments == [_old("alice")]
     out = capsys.readouterr().out
     assert "Would request reviews from @BobHu and @carol." in out     # alice: asked by the earlier run
+    printed = out.split("--- comment ---\n")[1].split("\n---------------")[0]
+    assert printed.endswith("\n" + record("alice", "bobhu", "carol"))  # the record it would have written
     assert "dry-run: nothing was posted" in out
 
 
@@ -485,7 +618,7 @@ def test_action_leaves_a_comment_of_an_earlier_version_alone(scenario, capsys):
     assert action.main() == 0
     assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
     assert [(c["id"], c["body"]) for c in scenario.comments][:1] == [(56, old)]
-    assert "note: comment 56 is under the title of this action but has no record of this action in it: " \
+    assert "note: comment 56 is under a title of this action but is not known to be this action's: " \
         "left alone" in capsys.readouterr().out
 
 
@@ -519,7 +652,9 @@ def test_action_touches_no_comment_but_its_own(scenario, capsys):
     assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
     assert [(c["id"], c["body"]) for c in scenario.comments][:2] == [(55, theirs), (56, other_workflow)]
     assert len(scenario.comments) == 3 and scenario.comments[2]["body"].startswith(MARKER)
-    assert "note: comment 56 is under the title of this action" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "note: comment 56 is under a title of this action" in out      # the other workflow's
+    assert "note: comment 55" not in out                                   # somebody else's: not our business
 
 
 @pytest.mark.parametrize("how", ["refused", "no answer on the author"])
@@ -773,6 +908,27 @@ def test_action_does_not_request_who_has_reviewed_already(scenario):
     assert body.endswith("\n" + record())
 
 
+def test_action_does_not_request_who_reviews_while_the_files_are_read(scenario):
+    """BobHu was requested by hand. He submits a review while the files of the
+    pull request are read, and GitHub takes him off the list of requested
+    reviewers as soon as he does: the list, read again before the first write,
+    no longer says he was asked. Who has reviewed is read there, after the
+    files: read before them, he would be asked for the review he just gave."""
+    scenario.pull["requested_reviewers"] = ["BobHu"]
+
+    def reviews():
+        if "BobHu" in scenario.pull["requested_reviewers"]:
+            scenario.pull["requested_reviewers"].remove("BobHu")
+            scenario.reviews = [{"user": {"login": "BobHu"}, "state": "APPROVED"}]
+
+    scenario.on_files = reviews
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["alice", "carol"]
+    body = scenario.comments[0]["body"]
+    assert "Already reviewed: @BobHu." in body and "Reviews requested from @alice and @carol." in body
+    assert body.endswith("\n" + record("alice", "carol"))
+
+
 def test_action_asks_nobody_twice_over_runs_even_when_the_request_is_gone(scenario):
     """The first run asked all three. Since then BobHu's request was removed, as
     GitHub does when he submits a review and as anybody may do by hand: the list
@@ -810,6 +966,53 @@ def test_action_asks_no_more_reviewers_in_all_than_top_n(scenario, monkeypatch):
     assert body.endswith("\n" + record("alice", "bobhu"))
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_action_asks_up_to_top_n_in_all_when_the_record_is_short(scenario, monkeypatch, capsys, dry_run):
+    """One reviewer is on the record from an earlier run; the two at the top now
+    are new to the pull request. The one asked before and the ones asked on
+    this run count alike: on their own, this run asked for as many again. The
+    dry run keeps to it as well: what it would have asked is bounded the same."""
+    monkeypatch.setenv("TOP_N", "2")
+    if dry_run:
+        monkeypatch.setenv("DRY_RUN", "true")
+    scenario.comments = [_old("carol")]                     # at the top then; not at the top now
+    assert action.main() == 0
+    asked = [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")]
+    if dry_run:
+        assert asked == [] and scenario.comments == [_old("carol")]
+        body = capsys.readouterr().out.split("--- comment ---\n")[1].split("\n---------------")[0]
+        assert "Would request reviews from @alice." in body
+    else:
+        assert asked == ["alice"]
+        body = scenario.comments[0]["body"]
+        assert "Reviews requested from @alice." in body
+    assert "Not asked, as this action asks at most 2 reviewers per pull request: @BobHu." in body
+    assert body.endswith("\n" + record("carol", "alice"))
+
+
+def test_action_asks_past_top_n_after_a_run_that_left_no_comment(scenario, monkeypatch):
+    """`top-n` is kept from one run to the next by the record at the end of the
+    comment. A run that asked for reviewers and then could not post its comment
+    — a request left not known made nor not made ends a run the same way — puts
+    nobody on the record. The next run finds those still on the PR's list of
+    requested reviewers, where they do not count towards `top-n`, and asks for
+    that many more."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.comment_status = 403
+    assert action.main() == 1                                   # alice and BobHu asked, the comment refused
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["alice", "bobhu"]
+    assert scenario.comments == []
+    scenario.requests.clear()
+    scenario.comment_status = 200
+    scenario.open_prs = [{"requested_reviewers": [{"login": "alice"}]}] * 10   # busy elsewhere: last place now
+    assert action.main() == 0                                   # a later run, after a push
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["carol"]
+    assert len(scenario.pull["requested_reviewers"]) == 3        # one more than `top-n`, in all
+    body = scenario.comments[0]["body"]
+    assert "Already requested: @BobHu." in body and "Reviews requested from @carol." in body
+    assert body.endswith("\n" + record("carol"))                 # the first run's requests are on no record
+
+
 # ---------- the pull request as it is when written to, not as it was first read ----------
 
 @pytest.mark.parametrize("changed, said", [
@@ -826,6 +1029,20 @@ def test_action_writes_nothing_when_the_pull_request_is_closed_or_a_draft_again_
     assert _no_writes(scenario) == [] and scenario.comments == []
     assert _pull_reads(scenario) == 2
     assert said in capsys.readouterr().out
+
+
+def test_action_says_when_the_files_listed_are_fewer_than_github_counts(scenario, capsys):
+    """GitHub counts the changed files on the pull request, and the files come
+    from a list of their own. Where the two disagree the recommendation was made
+    on less than the whole diff, and the log says so: quietly, it would look
+    like the diff was that small."""
+    scenario.pull_files = scenario.pull_files[:149]
+    assert action.main() == 0
+    assert "note: GitHub lists 150 changed files; the API returned 149" in capsys.readouterr().out
+    scenario.pull_files = scenario.pull_files + ["README.md"]        # as many as GitHub counts: nothing to say
+    assert action.main() == 0
+    out = capsys.readouterr().out
+    assert "changed files;" not in out and "updated recommendation comment" in out
 
 
 def test_action_recommends_for_the_head_the_pull_request_has_when_it_writes(scenario, capsys):
@@ -862,17 +1079,51 @@ def test_action_reads_again_when_the_pull_request_is_retargeted_while_it_is_read
             "reading it again") in capsys.readouterr().out
 
 
-def test_action_writes_nothing_when_the_pull_request_keeps_changing_while_it_is_read(scenario, capsys):
-    """Changed each time it was read. That is for the run the last change
-    started; this one writes nothing rather than score anything but the head of
-    the moment."""
-    pushes = itertools.count(1)
-    scenario.on_files = lambda: scenario.pull.update(head_sha=f"{next(pushes):040x}")
+def test_action_recommends_once_the_pull_request_stops_changing_while_it_is_read(scenario, monkeypatch, capsys):
+    """A new head under each of the first four readings, and then the same one:
+    the files of that one are scored, and that is what is written. Four changes
+    are the most the action takes; the fifth reading is its last."""
+    reads = []
+    real = action._pr_info
+
+    def pr_info(*args):
+        info = real(*args)
+        reads.append(info["head"])
+        return info
+
+    monkeypatch.setattr(action, "_pr_info", pr_info)
+
+    def push():                 # while the files of each of the first four readings are read
+        if len(reads) <= 4:
+            scenario.pull["head_sha"] = "abcd"[len(reads) - 1] * 40
+
+    scenario.on_files = push
     assert action.main() == 0
+    assert len(scenario.comments) == 1 and len(scenario.calls("POST", "requested_reviewers")) == 3
+    assert _pull_reads(scenario) == 1 + 5                        # once at the start, once after each reading
+    out, err = capsys.readouterr()
+    assert ("note: PR #7 got a new head while it was being read (1234567890ab -> aaaaaaaaaaaa): "
+            "reading that one instead") in out
+    assert ("note: PR #7 got a new head while it was being read (cccccccccccc -> dddddddddddd): "
+            "reading that one instead") in out
+    assert out.count("got a new head") == 4 and err == ""
+
+
+def test_action_fails_when_the_pull_request_keeps_changing_while_it_is_read(scenario, capsys):
+    """Changed under every reading, the fifth as well. Nothing is written —
+    rather than recommend for anything but the head of the moment — and the run
+    fails rather than pass: no run is sure to come for the last change (the
+    pull_request_target example does not run on a push, and neither example
+    runs when the base branch is changed), so a green run would be the last
+    word on the pull request."""
+    pushes = itertools.count(1)
+    scenario.on_files = lambda: scenario.pull.update(head_sha=f"{next(pushes):012x}{'0' * 28}")
+    assert action.main() == 1
     assert _no_writes(scenario) == [] and scenario.comments == []
-    assert _pull_reads(scenario) == 1 + 3
-    assert (f"PR #{NUMBER}: its head or its base changed 2 times while it was being read; nothing written. "
-            "The run started by the last of these changes recommends") in capsys.readouterr().out
+    assert _pull_reads(scenario) == 1 + 5                        # the fifth reading is the last: not begun again
+    err = capsys.readouterr().err
+    assert ("error: PR #7: its head or its base changed 4 times while it was being read; "
+            "nothing was written, and no run is sure to come for the last change") in err
 
 
 @pytest.mark.parametrize("head, said", [

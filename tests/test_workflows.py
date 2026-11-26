@@ -133,13 +133,14 @@ def test_signal_workflow_has_nothing_a_pull_request_could_take():
 
     synchronize is one of the types on purpose: the pull request is found again
     by its head commit, so without it a push that lands before the first lookup
-    would leave it without a recommendation."""
+    would leave it without a recommendation. So is reopened: one closed and
+    opened again is a common way to ask for a run, and nothing else would."""
     assert _active(SIGNAL) == [
         "name: reviewer-signal",
         "",
         "on:",
         "  pull_request:",
-        "    types: [opened, ready_for_review, synchronize]",
+        "    types: [opened, ready_for_review, synchronize, reopened]",
         "",
         "permissions: {}",
         "",
@@ -209,13 +210,20 @@ LOOKUP_SCRIPT = [
     "[[ \"$RUN_ID\" =~ ^[1-9][0-9]*$ ]] || { echo \"::error::the run id is not a number\"; exit 1; }",
     "# What the run was: the branch it ran on, the repository its head is",
     "# in, and when it was created. Checked against the event's head commit.",
+    "# Fields are separated by a character that is not a blank and that",
+    "# none of them can hold: `read` keeps an empty field where it is. Two",
+    "# tabs in a row would count as one, and what follows an empty field",
+    "# would shift into its place — a pull request whose fork is gone",
+    "# names neither the owner nor the repository of its head.",
+    "sep=$'\\x1f'",
     "run=$(gh api \"repos/$REPO/actions/runs/$RUN_ID\" \\",
-    "--jq '[.head_sha, .head_branch, (.head_repository.full_name // \"\"), .created_at] | map(tostring) | @tsv') \\",
+    "--jq '[.head_sha, .head_branch, (.head_repository.full_name // \"\"), .created_at] | map(tostring) | join(\"\\u001f\")') \\",
     "|| { echo \"::error::could not read what run $RUN_ID was\"; exit 1; }",
-    "IFS=$'\\t' read -r run_sha branch head_repo created <<< \"$run\" || true",
+    "IFS=$sep read -r run_sha branch head_repo created <<< \"$run\" || true",
     "if [[ \"$run_sha\" != \"$HEAD_SHA\" || -z \"$branch\" || -z \"$head_repo\" ]] \\",
     "|| [[ ! \"$created\" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then",
-    "echo \"::error::run $RUN_ID does not say what it ran on; the API answered: $run\"",
+    "# Said with blanks where the separators were, which the log would not show.",
+    "echo \"::error::run $RUN_ID does not say what it ran on; the API answered: ${run//$sep/ }\"",
     "exit 1",
     "fi",
     "stamp() { local d=${1//[^0-9]/}; echo \"${d:0:14}\"; }",
@@ -232,7 +240,7 @@ LOOKUP_SCRIPT = [
     "classify() {",
     "local number state oid ref owner name closed listed=0",
     "local open=() since=() all=()",
-    "while IFS=$'\\t' read -r number state oid ref owner name closed; do",
+    "while IFS=$sep read -r number state oid ref owner name closed; do",
     "[ -n \"$number\" ] || continue",
     "if [[ ! \"$number\" =~ ^[1-9][0-9]*$ || ! \"$state\" =~ ^(OPEN|CLOSED|MERGED)$ ]] \\",
     "|| [[ ! \"$oid\" =~ ^[0-9a-f]{40}$ ]] \\",
@@ -269,7 +277,7 @@ LOOKUP_SCRIPT = [
     "[ \"$attempt\" = 1 ] || sleep 10",
     "rows=$(gh pr list -R \"$REPO\" --state all --search \"$HEAD_SHA\" --limit 1000 \\",
     "--json number,state,headRefOid,headRefName,headRepositoryOwner,headRepository,closedAt \\",
-    "--jq '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // \"\"), (.headRepository.name // \"\"), (.closedAt // \"\")] | map(tostring) | @tsv') \\",
+    "--jq '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // \"\"), (.headRepository.name // \"\"), (.closedAt // \"\")] | map(tostring) | join(\"\\u001f\")') \\",
     "|| { echo \"::error::the search for the pull request failed\"; exit 1; }",
     "classify",
     "case \"$found\" in none:*) ;; *) break ;; esac",
@@ -289,14 +297,16 @@ LOOKUP_SCRIPT = [
     "echo \"number=$PR\" >> \"$GITHUB_OUTPUT\"",
 ]
 
-# What the lookup hands `gh`: the run first, then the search.
+# What the lookup hands `gh`: the run first, then the search. Fields are joined
+# by \x1f, written as jq writes it: a tab would not do, as `read` counts two in
+# a row as one and drops the empty field between them (run the lookup, below).
 RUN_ID = "123"
 RUN_ARGV = ["api", f"repos/o/r/actions/runs/{RUN_ID}", "--jq",
-            '[.head_sha, .head_branch, (.head_repository.full_name // ""), .created_at] | map(tostring) | @tsv']
+            '[.head_sha, .head_branch, (.head_repository.full_name // ""), .created_at] | map(tostring) | join("\\u001f")']
 SEARCH_ARGV = ["pr", "list", "-R", "o/r", "--state", "all", "--search", SHA, "--limit", "1000",
                "--json", "number,state,headRefOid,headRefName,headRepositoryOwner,headRepository,closedAt",
                "--jq", '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // ""), '
-                       '(.headRepository.name // ""), (.closedAt // "")] | map(tostring) | @tsv']
+                       '(.headRepository.name // ""), (.closedAt // "")] | map(tostring) | join("\\u001f")']
 
 
 def _lookup_step() -> list[str]:
@@ -359,12 +369,12 @@ def test_pull_request_target_example_waits_for_a_ready_pull_request_and_runs_the
     lines = _active(LEGACY)
     assert _top(lines) == ["name: reviewer-recommend", "on:", "permissions:", "jobs:"]
     assert [line for line in _block(lines, "on:") if line] == [
-        "on:", "  pull_request_target:", "    types: [opened, ready_for_review]"]
+        "on:", "  pull_request_target:", "    types: [opened, ready_for_review, reopened]"]
     assert [line for line in _block(lines, "permissions:") if line] == [
         "permissions:", "  contents: read", "  pull-requests: write"]
     job = _block(lines, "  recommend:")
     assert _children(job) == ["if: github.event.pull_request.draft == false", "runs-on: ubuntu-latest",
-                              "concurrency:", "steps:"]
+                              "timeout-minutes: 15", "concurrency:", "steps:"]
     # The vendored form is in the file as comments only. Checked out without
     # `ref:`, it would read the action from the PR's merge commit, in the job
     # that holds the token.
@@ -387,18 +397,22 @@ AFTER = "2026-11-26T12:00:01Z"          # closed after that: may have started it
 OTHER = "f" * 40                        # another head commit
 
 
+SEP = "\x1f"      # between the fields of a line, as the lookup reads them
+
+
 def _row(number, state, head, branch="feature/x", repo="someone/fork", closed=""):
     """A line of what the search prints for a pull request: its number, state,
-    head commit, branch, the owner and the name of the head repository, and
-    when it was closed (nothing while it is open)."""
+    head commit, branch, the owner and the name of the head repository (neither
+    for one whose fork is gone), and when it was closed (nothing while it is
+    open)."""
     owner, name = repo.split("/")
-    return "\t".join([str(number), state, head, branch, owner, name, closed])
+    return SEP.join([str(number), state, head, branch, owner, name, closed])
 
 
 def _run_row(sha=SHA, branch="feature/x", repo="someone/fork", created=CREATED):
     """A line of what the API prints for the run: its head commit, its branch,
     the repository of its head, and when it was created."""
-    return "\t".join([sha, branch, repo, created])
+    return SEP.join([sha, branch, repo, created])
 
 
 RUN = _run_row()
@@ -481,6 +495,14 @@ def test_lookup_reads_the_run_first_and_then_makes_one_complete_search(tmp_path)
     # Found by the commit, and not this pull request. Blank lines are skipped.
     ("\n" + _row(7, "OPEN", OTHER) + "\n" + _row(8, "OPEN", SHA, branch="feature/y")
      + "\n" + _row(42, "OPEN", SHA) + "\n\n", "number=42\n", 1, []),
+    # A pull request whose fork is gone names neither the owner nor the repository
+    # of its head: two empty fields in the middle of the line, which stay where
+    # they are. Closed before the run was created, it is no candidate — and,
+    # found by the commit, it must not fail the lookup of the one that is.
+    (_row(7, "CLOSED", OTHER, repo="/", closed=BEFORE) + "\n" + _row(42, "OPEN", SHA), "number=42\n", 1, []),
+    (_row(7, "MERGED", OTHER, repo="/", closed=BEFORE) + "\n" + _row(42, "OPEN", SHA), "number=42\n", 1, []),
+    (_row(7, "CLOSED", SHA, repo="/", closed=AFTER) + "\n" + _row(42, "OPEN", SHA), "number=42\n", 1, []),
+    (_row(7, "CLOSED", SHA, repo="/", closed=AFTER), NOT_FOUND, 3, [NONE.format(listed=1)]),
     # Several may have started the run: two that are open —
     (_row(8, "OPEN", SHA) + "\n" + _row(42, "OPEN", SHA), NOT_FOUND, 1, [SEVERAL]),
     # — or one open and one closed since the run was created, as when the pull
@@ -522,7 +544,10 @@ def test_lookup_fails_when_the_run_does_not_say_what_it_ran_on(tmp_path, run):
     everything", nor as "no pull request"."""
     proc, output, argv = _run_lookup(tmp_path, "run", run=run)
     assert proc.returncode != 0 and output == ""
-    assert _said(proc) == [f"::error::run {RUN_ID} does not say what it ran on; the API answered: {run}"]
+    # What was answered, with a blank where each separator was: that character
+    # itself would not show in a log.
+    assert _said(proc) == [f"::error::run {RUN_ID} does not say what it ran on; the API answered: {run.replace(SEP, ' ')}"]
+    assert "\x1f" not in proc.stdout + proc.stderr
     assert argv == [RUN_ARGV]                           # the search was not even made
 
 
@@ -553,8 +578,9 @@ def test_lookup_stops_at_a_head_that_is_not_a_commit_sha(tmp_path):
 
 def _not_as_expected(row: str) -> str:
     """What the step says about a line of the search it cannot read."""
-    number, state, oid, closed = (row.split("\t") + [""] * 7)[:3] + [(row.split("\t") + [""] * 7)[6]]
-    return "::error::a line of the search's answer is not as expected: " + " ".join([number, state, oid, closed])
+    fields = row.split(SEP) + [""] * 7
+    return "::error::a line of the search's answer is not as expected: " + " ".join(
+        [fields[0], fields[1], fields[2], fields[6]])
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
@@ -568,7 +594,7 @@ def _not_as_expected(row: str) -> str:
     _row(42, "OPEN", SHA[:-1]),
     _row(42, "CLOSED", SHA),                            # closed, and no time given
     _row(42, "MERGED", SHA, closed="yesterday"),
-    "42\tOPEN",                                         # fields missing altogether
+    "42" + SEP + "OPEN",                                # fields missing altogether
 ])
 def test_lookup_fails_when_a_line_of_the_search_is_not_as_expected(tmp_path, row):
     """Each line is checked before it is counted. A shape the step does not
@@ -594,21 +620,38 @@ def test_lookup_fails_when_the_search_fails(tmp_path):
 @pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
 def test_lookup_reads_through_the_jq_filters_it_passes_to_gh(tmp_path):
     """The two jq filters as the workflow writes them, run by jq on the JSON the
-    API answers. Fields the API leaves out come back as empty strings — and a
-    pull request whose head repository is not named is no candidate."""
+    API answers. Fields the API leaves out come back as empty strings, each in
+    its place: a pull request whose head repository is not named is no
+    candidate, open or closed, and does not fail the lookup either."""
     of_the_head = {"headRepositoryOwner": {"login": "someone"}, "headRepository": {"name": "fork"}}
+    gone = {"headRepositoryOwner": None, "headRepository": None}
     run_json = json.dumps({"id": int(RUN_ID), "head_sha": SHA, "head_branch": "feature/x", "event": "pull_request",
                            "head_repository": {"full_name": "someone/fork", "owner": {"login": "someone"}},
                            "created_at": CREATED})
     prs_json = json.dumps([
         {"number": 7, "state": "CLOSED", "headRefOid": OTHER, "headRefName": "feature/x", **of_the_head, "closedAt": AFTER},
-        {"number": 8, "state": "OPEN", "headRefOid": SHA, "headRefName": "feature/x",
-         "headRepositoryOwner": None, "headRepository": None, "closedAt": None},
+        {"number": 8, "state": "OPEN", "headRefOid": SHA, "headRefName": "feature/x", **gone, "closedAt": None},
+        {"number": 9, "state": "CLOSED", "headRefOid": OTHER, "headRefName": "feature/x", **gone, "closedAt": AFTER},
+        {"number": 10, "state": "MERGED", "headRefOid": SHA, "headRefName": "feature/x", **gone, "closedAt": AFTER},
         {"number": 42, "state": "OPEN", "headRefOid": SHA, "headRefName": "feature/x", **of_the_head, "closedAt": None},
     ])
     proc, output, argv = _run_lookup(tmp_path, "json,json", run_json=run_json, prs_json=prs_json)
     assert (proc.returncode, output) == (0, "number=42\n") and argv == [RUN_ARGV, SEARCH_ARGV]
     assert proc.stdout == ""
+
+
+@pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
+def test_lookup_fails_when_the_run_does_not_name_the_repository_of_its_head(tmp_path):
+    """The one empty field that is not allowed: with the repository of the
+    head unknown, every pull request with the head commit would pass for a
+    candidate. Read as a tab-separated line, the creation time shifted into
+    its place and the run failed for that instead; it fails for this."""
+    run_json = json.dumps({"id": int(RUN_ID), "head_sha": SHA, "head_branch": "feature/x", "event": "pull_request",
+                           "head_repository": None, "created_at": CREATED})
+    proc, output, argv = _run_lookup(tmp_path, "json", run_json=run_json)
+    assert proc.returncode != 0 and output == "" and argv == [RUN_ARGV]
+    assert _said(proc) == [f"::error::run {RUN_ID} does not say what it ran on; "
+                           f"the API answered: {_run_row(repo='').replace(SEP, ' ')}"]
 
 
 def test_the_action_is_pinned_and_gets_the_number_it_was_given():

@@ -316,3 +316,42 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
         "DRY_RUN": "${{ inputs.dry-run }}",
     }
     assert text.count("${{ inputs.") == len(names)          # and nowhere else
+
+
+def test_action_file_takes_the_whole_history_and_defaults_to_what_readme_shows():
+    """action.yml, on what a well-meant edit can undo besides. The checkout
+    takes the whole history: a shallow clone holds one commit, and the
+    recommendation would rest on that. The token is an input with no default,
+    so which token enters a job that can write is written in the workflow that
+    calls the action, for whoever reads it. Every other input is optional and
+    defaults to what the Inputs table of README says it does; among them, to
+    ask for the reviewers and not to be a dry run, since a workflow that says
+    nothing of them is the common case."""
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "action.yml").read_text(encoding="utf-8")
+    step = text.split("\n    - name: Checkout full history\n", 1)[1].split("\n    - ", 1)[0]
+    assert re.findall(r"^[ \t]*fetch-depth:\s*(\S+)\s*$", step, flags=re.M) == ["0"]
+
+    declared = text.split("\ninputs:", 1)[1].split("\nruns:", 1)[0]
+    bodies = {}
+    for part in re.split(r"^(?=  [a-z0-9-]+:\s*$)", declared, flags=re.M)[1:]:
+        name, _, body = part.partition("\n")
+        bodies[name.strip()[:-1]] = body
+
+    def field(name: str, key: str) -> list[str]:
+        return re.findall(rf"^    {key}:\s*(.*?)\s*$", bodies[name], flags=re.M)
+
+    assert field("github-token", "required") == ["true"] and field("github-token", "default") == []
+    optional = [name for name in bodies if name != "github-token"]
+    assert all(field(name, "required") == ["false"] for name in optional)
+    assert {name: field(name, "default") for name in optional} == {
+        "pull-request-number": ["''"], "top-n": ["'3'"], "window-days": ["'365'"],
+        "request-reviewers": ["'true'"], "dry-run": ["'false'"],
+    }
+
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    shown = {name: re.search(rf"^\| `{name}` \| ([^|]*?) \|", readme, flags=re.M) for name in bodies}
+    assert all(shown.values()), "an input is missing from the Inputs table of README"
+    assert shown["github-token"].group(1).strip() == "— (required)"
+    assert {name: shown[name].group(1).strip().strip("`") for name in optional} == {
+        name: field(name, "default")[0].strip("'") or "—" for name in optional}

@@ -101,6 +101,69 @@ def test_decayed_counts_sums_the_weights():
     }
 
 
+# ---------- what the API says of this pull request's reviews, and of the open ones ----------
+
+def test_submitted_reviewers_counts_a_review_once_given_however_it_ended(monkeypatch):
+    """A dismissed review counts: the reviewer has seen the pull request and
+    was told of it, and asking them is asking twice. One still being written
+    does not: nothing was said yet. A review of an account that is gone is
+    nobody's. Logins come back lowercase, as they are compared everywhere. The
+    list is read with a query string and no field arguments: with those, gh
+    would not make a GET of it."""
+    rows = [{"login": "Alice", "state": "APPROVED"}, {"login": "BobHu", "state": "DISMISSED"},
+            {"login": "carol", "state": "PENDING"}, {"login": None, "state": "COMMENTED"},
+            {"state": "CHANGES_REQUESTED"}]
+    asked = []
+
+    def api(args):
+        asked.append(args)
+        return rows
+
+    monkeypatch.setattr(reviewlog, "gh_json_values", api)
+    assert reviewlog.submitted_reviewers("o", "n", 7) == {"alice", "bobhu"}
+    assert asked == [["api", "--paginate", "repos/o/n/pulls/7/reviews",
+                      "--jq", ".[] | {login: .user.login, state}"]]
+
+
+def test_pending_reviews_count_what_the_open_pull_requests_wait_for_over_all_pages(monkeypatch):
+    """Every open pull request but the one this runs for — its own requests
+    would count against the people just asked on it — and every page of them:
+    a repository with more open pull requests than fit on a page has its busiest
+    reviewers on the later ones. Logins are counted lowercase, as everywhere."""
+    pages = {
+        1: [{"number": 1, "requested_reviewers": [{"login": "Alice"}, {"login": "BobHu"}]},
+            {"number": 7, "requested_reviewers": [{"login": "Alice"}]},         # the one this runs for
+            {"number": 2, "requested_reviewers": []}, {"number": 3},            # none: two ways of saying it
+            *[{"number": 100 + i, "requested_reviewers": [{"login": "carol"}]} for i in range(96)]],
+        2: [{"number": 501, "requested_reviewers": [{"login": "alice"}]},
+            {"number": 502, "requested_reviewers": [{"login": "Eve"}]}],
+    }
+    read = []
+
+    def api(args):
+        read.append(args)
+        return pages[int(args[-1].rsplit("page=", 1)[1])]
+
+    monkeypatch.setattr(reviewlog, "gh_json", api)
+    assert reviewlog.fetch_pending_reviews("o", "n", skip=7) == {"alice": 2, "bobhu": 1, "carol": 96, "eve": 1}
+    assert len(pages[1]) == 100 and read == [
+        ["api", f"repos/o/n/pulls?state=open&per_page=100&page={page}"] for page in (1, 2)]
+
+
+def test_pending_reviews_stop_at_ten_pages(monkeypatch):
+    """Ten pages of 100 are read and no more: a repository with more open pull
+    requests than that is counted on its first thousand."""
+    asked = []
+
+    def api(args):
+        asked.append(args)
+        return [{"number": len(asked), "requested_reviewers": [{"login": "alice"}]}] * 100
+
+    monkeypatch.setattr(reviewlog, "gh_json", api)
+    assert reviewlog.fetch_pending_reviews("o", "n") == {"alice": 1000}
+    assert len(asked) == 10
+
+
 # ---------- identity: git author -> GitHub login ----------
 
 def test_identity_is_resolved_by_email_and_never_by_name():

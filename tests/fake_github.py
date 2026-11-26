@@ -48,6 +48,8 @@ class FakeGitHub:
         # pull request under review
         self.pull: dict = {}
         self.pull_files: list[str] = []
+        # a login as requested -> as GitHub lists it: "BobHu" for "bobhu". Unlisted logins come back as asked.
+        self.requested_as: dict[str, str] = {}
         # default-branch commits: {"login": str ("" when not linked), "email": str, "date": iso}
         self.commits: list[dict] = []
         # commits reachable from one ref, keyed by what the `sha` parameter asks
@@ -172,8 +174,11 @@ class FakeGitHub:
             "changed_files": self.pull["changed_files"],
             "base": {"ref": self.pull.get("base_ref", "main")},
             "head": {"sha": self.pull.get("head_sha", HEAD_SHA)},
-            "requested_reviewers": [{"login": r} for r in self.pull["requested_reviewers"]],
+            "requested_reviewers": self._listed_reviewers(),
         }, ""
+
+    def _listed_reviewers(self) -> list[dict]:
+        return [{"login": self.requested_as.get(r, r)} for r in self.pull["requested_reviewers"]]
 
     def _pull_files(self, m, parsed, query, body):
         number = int(m.group(1))
@@ -201,7 +206,7 @@ class FakeGitHub:
                 message = READ_ONLY if status == 403 else NOT_COLLABORATOR
                 return status, _error(status, message), ""
         self.pull.setdefault("requested_reviewers", []).extend(reviewers)
-        return 200, {"requested_reviewers": [{"login": r} for r in self.pull["requested_reviewers"]]}, ""
+        return 200, {"requested_reviewers": self._listed_reviewers()}, ""
 
     def _commits(self, m, parsed, query, body):
         if query.get("sha"):

@@ -10,9 +10,10 @@ name: reviewer-recommend
 
 on:
   pull_request_target:
-    types: [opened, ready_for_review]
+    types: [opened, ready_for_review, reopened]
     # To run again when the PR gets new commits, add synchronize: the comment is edited in
     # place, and reviewers who were already requested stay requested.
+    # reopened: one closed and opened again is recommended for as on opening.
 
 permissions:
   contents: read
@@ -23,6 +24,7 @@ jobs:
     # Drafts wait until they are marked ready for review (the ready_for_review event).
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Runs of one pull request take turns, so that two of them cannot both find
     # no comment yet and each post one.
     concurrency:
