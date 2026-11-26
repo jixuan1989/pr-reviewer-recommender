@@ -45,26 +45,36 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head sha is not a commit SHA"; exit 1; }
-          # Also finds a pull request from a fork. An empty result is normal: the
-          # author pushed again, so the head of the pull request has moved on,
-          # and the push starts a run of its own. The search index can take a
-          # moment to list a pull request that was just opened, so ask three
-          # times before concluding that. A query that fails fails this step:
-          # it must not read as "no pull request". The search ranks by how well
-          # a pull request matches and lists 30 by default; 100 leaves room for
-          # the one with this head commit not to be among the first.
-          PR=
+          # Also finds a pull request from a fork. What comes back names the
+          # case: "number:<n>" when exactly one open pull request has this head
+          # commit; "several:<n,n>" when more than one does; "none:<count>",
+          # with the number of pull requests the search listed, when none does.
+          # A failed query fails this step: it must not read as "no pull
+          # request". The search ranks by how well a pull request matches and
+          # lists 30 by default; 1000 leaves room for the one with this head
+          # commit not to be among the first.
+          filter='[.[] | select(.headRefOid == "'"$HEAD_SHA"'")] as $hit
+            | if ($hit | length) == 1 then "number:\($hit[0].number)"
+              elif ($hit | length) > 1 then "several:\($hit | map(.number) | sort | join(","))"
+              else "none:\(length)" end'
+          found=none:0
           for attempt in 1 2 3; do
             [ "$attempt" = 1 ] || sleep 10
-            PR=$(gh pr list -R "$REPO" --state open --search "$HEAD_SHA" \
-              --json number,headRefOid --limit 100 \
-              --jq "[.[] | select(.headRefOid == \"$HEAD_SHA\")] | if length == 1 then .[0].number else empty end")
-            [ -n "$PR" ] && break
+            found=$(gh pr list -R "$REPO" --state open --search "$HEAD_SHA" \
+              --json number,headRefOid --limit 1000 --jq "$filter")
+            case "$found" in none:*) ;; *) break ;; esac
           done
-          # Two open pull requests can have the same head commit, a branch sent
-          # to two branches. Nothing tells which one started this run, so that
-          # counts as none: the comment must not land on the other one.
-          [ -n "$PR" ] || echo "no single open pull request with head $HEAD_SHA: nothing to recommend"
+          PR=
+          case "$found" in
+            number:*) PR=${found#number:} ;;
+            several:*) echo "no single open pull request with head $HEAD_SHA: ${found#several:} share it, and nothing tells which one started this run: nothing to recommend" ;;
+            # Normal when the author pushed again: the head of the pull
+            # request has moved on, and the push starts a run of its own. The
+            # search index can also take a moment to list a pull request that
+            # was just opened, which is why it was asked three times.
+            none:*) echo "no open pull request with head $HEAD_SHA among the ${found#none:} the search listed: nothing to recommend" ;;
+            *) echo "::error::unexpected answer from gh: $found"; exit 1 ;;
+          esac
           echo "number=$PR" >> "$GITHUB_OUTPUT"
 
   recommend:
@@ -93,3 +103,21 @@ jobs:
           # top-n: '3'                  # how many reviewers to recommend and request (at least 2)
           # request-reviewers: 'false'  # post the comment only
           # dry-run: 'true'             # print to the log only; write nothing
+
+      # Vendored form, for repositories that allow no action from outside
+      # (Apache Software Foundation repositories allow apache/*, github/* and
+      # actions/* only, and any other action has to be approved by Infra first):
+      # keep a copy of this repository under .github/actions/reviewer-recommender
+      # on the default branch and use these two steps instead of the one above.
+      # This workflow runs from the default branch, so no `ref:` is needed: the
+      # checkout takes the commit of this run, not the tip the branch has when
+      # the job starts. The job holds a write token, so actions/checkout is
+      # pinned to a commit SHA here as well, the one action.yml uses.
+      # - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      #   with:
+      #     fetch-depth: 0
+      #     persist-credentials: false
+      # - uses: ./.github/actions/reviewer-recommender
+      #   with:
+      #     github-token: ${{ secrets.GITHUB_TOKEN }}
+      #     pull-request-number: ${{ needs.find.outputs.number }}

@@ -137,10 +137,12 @@ Commits and reviews in the modules this PR touches, each weighted by a 180-day h
 没有模块历史可依」，而不是「0 次提交」。
 
 `workflow_run` 下 action 读的是默认分支。PR 打到别的分支时，表格上方多一行说明读的是哪个分支：
-`> ℹ️ Based on \`main\`, not on \`release/2.0\`, the branch this PR targets. The modules and the reviewers are those of \`main\`.`
+`> ℹ️ Based on \`main\`, not on \`release/2.0\`, the branch this PR targets: the modules and the commit history are those of \`main\`. The review records are those of the whole repository.`
 
-退出码：0 = 完成，或没有可推荐的对象；1 = GitHub 调用失败，或评论没发出去；2 = 环境变量不合法
-（`PR_NUMBER` 不是 PR 号——空的、`0`、`#12`——时在问任何 API 之前就退出，报错里引用原值）。
+退出码：0 = 完成，没有可推荐的对象，或 PR 已经关闭（读到 `state` 为 `closed` 时什么都不写）；
+1 = GitHub 调用失败，评论没发出去，或者拿不准 PR 是否还开着——API 报回的 `state` 既不是 `open` 也不是 `closed`
+（当成已关闭会一声不响地跳过推荐，当成打开则会写入，所以报错退出）；2 = 环境变量不合法（`PR_NUMBER` 不是 PR 号——
+空的、带前导零的、`0`、`#12`、非 ASCII 数字、超过 12 位——时在问任何 API 之前就退出，报错里引用原值）。
 评论发不出去算失败，不算告警：一次什么都没发却显示成功的运行，和一次成功的运行看起来一样。
 
 ## 5. 回测协议（scripts/backtest.py）
@@ -329,8 +331,10 @@ tsfile 用 action 的语料量（`--scan-prs 100 --max-prs 50`）：16 个 PR，
 
 ### 10.2 Review 负载均衡（reviewlog.fetch_pending_reviews）
 
-实时统计打开的 PR 上的 `requested_reviewers`（REST `/pulls?state=open`）：每个挂起请求对总分乘 0.75，
-达到 6 个直接排除。**只在 action 实时运行时生效**——回测的参考时间在过去，「当时的待审数」拿不到。
+实时统计打开的 PR 上的 `requested_reviewers`（REST `/pulls?state=open`，最多读 10 页、1000 个打开的 PR）：每个挂起请求
+对总分乘 0.75，达到 6 个直接排除。**当前 PR 自己的 review 请求不计入**：`synchronize` 之后的重算里，上一轮请求的 reviewer
+已经挂在请求列表上，计入的话他们会在这一轮降权，空出来的名次让给别人的下一次请求——每 push 一次就多请求一批人。
+**只在 action 实时运行时生效**——回测的参考时间在过去，「当时的待审数」拿不到。
 
 ### 10.3 建议性 CODEOWNERS 生成（scripts/gen_codeowners.py）
 
@@ -371,9 +375,18 @@ tsfile 用 action 的语料量（`--scan-prs 100 --max-prs 50`）：16 个 PR，
   2026 年之前，另 8 个打开于 2026 年、原因没有查明），1 个 GitHub 没有报告合并状态。`pull_request_target` 不受批准影响，
   这是它相对 `workflow_run` 的一处实打实的优势。老 PR 在任何触发方式下都要有一个新事件才会被推荐，这一点上两种写法没有差别。
 - **两个 PR 共用一个 head 提交时不推荐**（§12.2）：一个分支开到两个 base 分支，`workflow_run` 写法不知道是哪个触发的，
-  两个都不写。iotdb 打开的 PR 里没有这种情形（2026-11-26）。
+  两个都不写。iotdb 打开的 PR 里没有这种情形（2026-11-26）。谁都做得到：对别人的分支再开一个 PR 不需要任何权限，
+  所以这不是「不会发生」，而是「发生了就不写」——集成测试覆盖了这一情形（查到两个 PR 时 `find` 打印提示、以 0 退出，
+  `recommend` 因为 PR 号为空而跳过）。
 - **搜索索引迟于第三次查找时没有推荐**：查找问三次、间隔 10 秒；都落空的话这次运行以提示结束，下一次 push 会带来推荐。
-  fork 上的五次查找都是第一次就找到。
+  fork 上的查找都是第一次就找到。
+- **ASF 仓库里，允许名单之外的 action 默认被拦**（§12.2）：`apache/*`、`github/*`、`actions/*` 以外的 action 要先过安全审查、
+  进 `apache/infrastructure-actions` 的允许名单才能运行。在那之前，ASF 仓库能用的是把 action 的文件放进仓库、以本地路径调用
+  的写法（vendored）。
+- **来自 fork 的 PR 要等 signal 被批准**：按 ASF 政策，「非提交者的运行是否要批准」这个选项的默认值是「外部贡献者一律要批准」
+  （仓库可以申请改成只第一次要批准）。批准之前 signal 不跑，`workflow_run` 也就不触发。iotdb 当前用的是哪一种，公开数据看不出来：
+  2026-11-26 最近打开的 46 个 fork PR 里，29 个立刻有运行记录，8 个等了 10 分钟到 14 小时，9 个没有（原因都没有记录）。
+- **推荐是启发式的**：它按提交和 review 的历史排序，不了解角色分工，也不读 PR 的内容（标题、描述、改动本身都不看）。
 - **回测的简化**：历史统一从默认分支的克隆里读，模块图和依赖图取自克隆 HEAD，负载信号不回溯（§5）。
   对打到发布分支的 PR，action 实际读的是 base 分支的历史，与此略有差别，差别大小没有量化。
 - **按时间戳防泄漏有其边界**：提交按 committer date 截断，squash / rebase 合入的提交在合并前不可见；
@@ -398,12 +411,13 @@ tsfile 用 action 的语料量（`--scan-prs 100 --max-prs 50`）：16 个 PR，
 | 7 | 耦合加分泄漏到没触及的模块；大 PR 文件列表被截断在 100 个；评论列表不分页；按集合迭代导致评论不稳定；`distribution` 模块被吞；locale 依赖运行环境 | 排名与评论文案不确定或出错 | 逐项修复；多哈希种子的确定性回归测试 | 单测 |
 | 8 | action 在 `pull_request_target` 下检出的是默认分支 | 打到非默认分支的 PR 读错历史 | 检出 `base.sha`、`persist-credentials: false`；README 与示例 workflow 改为 `pull_request_target`；action 内部的 `actions/checkout` 固定到提交 SHA（带写权限的 job 里不该有可变的代码来源） | 真实 GitHub 的运行日志 |
 
-测试：129 个。其中一组用真实的 `gh` CLI 对着进程内的假 GitHub 跑完整的 action 流程，
-覆盖请求 reviewer 的成功、已被请求、失败三种结果，评论的新建、就地更新、去重（编辑最新的一条、删除旧的），
-`PR_NUMBER` 不合法时的报错，以及「读的分支不是 PR 的目标分支」时评论里的说明行；另一个测试守着 `action.yml` 里
-与权限有关的几项（只检出 base 一侧、不保留凭据、checkout 固定到提交 SHA、每个输入都接到了环境变量上、
-`BASE_REF` 的表达式）；还有一组守着三个 workflow 文件（§12.2）：短的块逐行整块比较——权限、表达式、步骤都加不进去——
-并用替身 `gh` 在 `bash -e` 下真的执行查找 PR 的那段脚本，替身记下每次调用的完整参数。
+测试：150 个（五个文件）。其中一组用真实的 `gh` CLI 对着进程内的假 GitHub 跑完整的 action 流程，
+覆盖请求 reviewer 的成功、已被请求、失败三种结果，评论的新建、就地更新、去重（编辑最新的一条、只删同一作者的旧评论、
+编辑被拒时改为新建）、POST 的应答丢失后不重发，`PR_NUMBER` 不合法（空、带前导零、非 ASCII 数字等）时的报错，
+PR 已关闭时不动它、拿不准它是否还开着时退出 1，以及「读的分支不是 PR 的目标分支」时评论里的说明行；
+另一个测试守着 `action.yml` 里与权限有关的几项（只检出 base 一侧或默认分支的提交、不保留凭据、checkout 固定到提交 SHA、
+每个输入都接到了环境变量上、`BASE_REF` 的表达式）；还有一组守着三个 workflow 文件（§12.2）：短的块逐行整块比较——
+权限、表达式、步骤都加不进去——并用替身 `gh` 在 `bash -e` 下真的执行查找 PR 的那段脚本，替身记下每次调用的完整参数。
 
 ### 12.1 2026-11-26 补充：评论改为英文
 
@@ -442,8 +456,10 @@ GITHUB_TOKEN」，「From November 2026, the pull_request_target trigger is disa
   - `recommend`（`needs: find`，`if: needs.find.outputs.number != ''`，`contents: read` + `pull-requests: write`，
     `timeout-minutes: 15`）：只有一个 step，调用远程 action。按 PR 号设并发组，`cancel-in-progress: false`。
 - **事件里只取三个字段**：`event`、`conclusion` 用来决定跑不跑（在 `if:` 里）；`head_sha` 用来找 PR——它由 GitHub 设置，
-  PR 伪造不了。没有任何事件值被插进 `run:` 脚本。`workflow_run` 事件里没有 PR：`github.event.pull_request` 为 null，
-  对 fork PR `pull_requests` 数组也是空的（政策原话），所以 PR 只能通过 API 找。
+  PR 伪造不了。没有任何事件值被插进 `run:` 脚本。`workflow_run` 事件里没有可以直接用的 PR：`github.event.pull_request` 为 null；
+  对 fork PR，`workflow_run.pull_requests` 数组也是空的（政策原话；同仓 PR 的事件里它有条目，§9），所以 PR 通过 API 按 head 找。
+  同仓 PR 的那份条目没有被用作第二个来源：fork PR 没有它，而且两个共用 head 的同仓 PR 是否都会列出没有测过——
+  查找对两种 PR 走同一条路。
 
 **为什么拆成两个 job**：并发组要按 PR 号来设，而 PR 号要到 `find` 里查出来才知道；带写权限的 job 又必须排在 `find` 之后。
 不拆就没有并发组，「draft 一打开就转 ready」的两次运行会重叠，各自都没看到对方的评论、各发一条。并发组设在 job 级
@@ -453,13 +469,18 @@ GITHUB_TOKEN」，「From November 2026, the pull_request_target trigger is disa
 
 **查找 PR 的脚本**（相对政策示例的改动）：
 
-- **去掉 `| head -n1` 管道**，由 jq 取结果。`run:` 不写 `shell:` 时 GitHub 用的是 `bash -e`，没有 pipefail：
+- **去掉 `| head -n1` 管道**，由 jq 取结果，答案带着标签。`run:` 不写 `shell:` 时 GitHub 用的是 `bash -e`，没有 pipefail：
   `gh … | head -n1` 在查询失败时这一步照样成功、PR 号为空，与「作者又 push 了」无法区分，推荐就这样静默跳过。
-  现在查询失败会让这一步失败。把政策原文的那三行换进示例文件跑测试可以复现：这一步以退出码 0 结束，PR 号为空。
-- **恰好一个才取**（`if length == 1 then .[0].number else empty end`）。两个打开的 PR 可以共用一个 head 提交（一个分支
-  开到两个 base 分支），而 `workflow_run.pull_requests` 对 fork PR 是空的，没法知道是哪个触发的；这时两个都不写，
-  评论不能落到另一个 PR 上。iotdb 打开的 PR 里没有共用 head 的（2026-11-26）。
-- **`--limit 100`**。搜索按匹配度排序，默认只列 30 条；带上这个 head 提交的那个 PR 不一定排在前面。
+  把政策原文的那三行换进示例文件跑测试可以复现：这一步以退出码 0 结束，PR 号为空。现在 jq 只给出三种答案——
+  `number:<号>`（恰好一个打开的 PR 的 head 是这个提交）、`several:<号,号>`（多于一个）、`none:<搜索列出的条数>`（没有）——
+  脚本按标签分派：`number:` 取出 PR 号；`several:` 和 `none:` 打印一句说明后以 0 退出，PR 号留空，`recommend` 跳过；
+  **其余任何输出都让这一步失败**（`::error::unexpected answer from gh`）。查询失败本来就会让这一步失败（`set -e` 下赋值语句的
+  退出码就是命令替换里那条命令的退出码），空输出算失败是防着这一层被绕过（比如有人加一句 `|| true`）。
+- **恰好一个才取**。两个打开的 PR 可以共用一个 head 提交（一个分支开到两个 base 分支），而事件里没有说明是哪个触发的
+  （`github.event.pull_request` 为 null，`workflow_run.pull_requests` 对 fork PR 是空的）；这时两个都不写，评论不能落到另一个 PR 上。对别人的分支再开一个 PR 不需要任何权限，
+  所以谁都做得到。iotdb 打开的 PR 里没有共用 head 的（2026-11-26）。
+- **`--limit 1000`**。搜索按匹配度排序，默认只列 30 条；带上这个 head 提交的那个 PR 不一定排在前面。搜索结果的条数写进
+  `none:` 的答案里，日志里能看到当时列出了多少个。
 - **空结果时隔 10 秒再查，最多三次**。signal 几秒就跑完，查找发生在事件之后十几到几十秒，搜索索引未必已经列出这个提交；
   而空结果本身也是「作者又 push 了」的正常情形，所以多问两次的代价只是这种情形下多等 20 秒。2026-11-26 在四个繁忙的
   公开仓库（NixOS/nixpkgs、microsoft/vscode、home-assistant/core、apache/arrow）上只读监视了 12 分钟里的 7 个新开 PR：
@@ -471,22 +492,47 @@ GITHUB_TOKEN」，「From November 2026, the pull_request_target trigger is disa
 返回**（都是空数组）；搜索两种都是 20/20。已关闭的 fork PR 另测 12 个：该接口返回 9 个（没返回的 3 个都未合并），
 搜索返回 11 个。
 
-形态定为**远程 action**，钉到完整提交 SHA（ASF 要求外部 action 钉到项目评审过的提交）。README 和示例里只保留远程形态；
+形态定为**远程 action**，钉到完整提交 SHA（ASF 要求外部 action 钉到项目评审过的提交）。README 和示例里以远程形态为准；
 `workflow-example.yml` 里的本地形态（vendored）作为注释保留，其中 `actions/checkout` 同样钉到提交 SHA——那一步运行在
 持有写 token 的 job 里。
+
+**远程 action 在 ASF 仓库里跑不起来，直到进了允许名单。** ASF 的 `apache/infrastructure-actions` 仓库维护这份名单
+（`actions.yml`）：`apache/*` 仓库默认拦下来自外部的 action，只有 `apache/*`、`github/*`、`actions/*` 三个命名空间是自动允许的，
+其余的要先过安全审查、由 Infra 加进名单；另一条路是把 action 捐给 `apache/infrastructure-actions`。在那之前能用的只有本地形态。
+所以 `workflow-example-workflow-run.yml` 的 `recommend` job 里，远程那一步之后以注释给出了等价的本地写法，README 也有完整的一份：
+先 `actions/checkout`（钉到与 `action.yml` 相同的提交，`fetch-depth: 0`，`persist-credentials: false`，**不写 `ref:`**——
+这个 workflow 从默认分支运行，检出的就是这次运行的提交，而不是 job 开跑时分支的顶端；写了反而要自己去保证它指向默认分支），
+再 `uses: ./.github/actions/reviewer-recommender`，输入与远程那一步逐项相同。这个形态下，带写 token 的 job 里跑的是
+checkout 和仓库自己的 action，没有任何外部代码（`actions/checkout` 除外）。
+
+两种形态各有代价：远程形态更新 action 只需改 workflow 里的一行提交号，但要先过允许名单；本地形态随时可用，但每次更新都要
+把 action 的文件重新拷进仓库（`action.yml`、`reviewer_recommender/`、`LICENSE`），并且和调用它的 workflow 一起改——
+workflow 传了这版 action 没声明的输入时，GitHub 在启动那一步时就会报错。
 
 action 一侧的改动：
 
 - 新增可选输入 `pull-request-number`：`workflow_run` 事件里没有 PR，只能由 workflow 传入；不传时仍取事件里的 PR 号
   （`inputs.pull-request-number || github.event.pull_request.number`）。这个表达式按 GitHub 的规则只把空串当作「没传」，
   所以 `0`、`#12`、空格都会压过事件里的 PR 号；action 入口对这类值报错并退出（2），在问任何 API 之前。
+  合法的值是 1 到 12 位 ASCII 数字、不带前导零（先去掉首尾空白）。原先用 `isdecimal()` 加上位数和「不全为零」两个判断，
+  它会放行别的文字里的数字（`int('١٢')` 是 12）和带前导零的写法；现在用正则。
 - 新增环境变量 `BASE_REF`（`github.event.pull_request.base.ref || github.ref_name`）：盘上检出的是哪个分支。它和 PR 的目标
   分支不同时，日志里说明，评论的表格上方多一行（§4）。
-- checkout 的 `ref` 改为 `github.event.pull_request.base.sha || github.ref`：`pull_request_target` 下仍是 PR 的 base 提交；
-  `workflow_run` 下事件里没有 PR，落到默认分支——也是这种 workflow 唯一允许检出的分支。
+- checkout 的 `ref` 改为 `github.event.pull_request.base.sha || github.sha`：`pull_request_target` 下仍是 PR 的 base 提交；
+  `workflow_run` 下事件里没有 PR，落到 `github.sha`——这次运行所在的默认分支提交，也是这种 workflow 唯一允许检出的分支。
+  不用 `github.ref`（分支名）：`workflow_run` 的 job 可能排很久队才开跑，按分支名检出拿到的是开跑时的顶端，不是 listener
+  文件所在的那个提交。
+- **PR 是否还开着在读任何东西之前查**：`workflow_run` 的 job 可能排很久队，等到它时 PR 也许已经关闭或合并。`state` 为
+  `closed` 就以 0 退出，什么都不写；既不是 `open` 也不是 `closed` 则报错退出（1）。
 - draft 判断挪进 action（读 API 的 `draft` 字段，命中就退出、什么都不写）。signal workflow 里的 draft 标志来自 PR 自己，不可信。
-- 评论去重：发评论前列出自己留下的旧评论（按标题里的标记和作者），有就就地编辑最新的一条，其余的删掉；删除失败只告警，
-  不让一次成功的推荐因为清理失败而失败。这是并发组之外的又一层保险。
+- **负载里不计当前 PR 自己的 review 请求**（§10.2）。
+- 评论去重：发评论前列出「自己的」旧评论——标题是本 action 的标题（旧版的标题也认），并且作者是 token 所属的账号
+  （`gh api user`；读不到时退而求其次，认任何 `[bot]` 账号）。有就就地编辑最新的一条；编辑被拒（猜错了作者，
+  或评论刚被删掉）就改为新建，什么都不删；编辑成功后，只删除**与被编辑的那条同一作者**的更早评论，别的作者的只记一句日志。
+  删除失败只告警，不让一次成功的推荐因为清理失败而失败。这是并发组之外的又一层保险。
+- **POST 不盲目重试**：评论可能已经建成、只是应答丢了，再发一次就是两条。POST 失败且错误是瞬时的一种（超时、5xx、429）
+  时，等 2、4 秒各重试一次，每次重试之前先列出评论，发现自己的评论里有一条正文与这次要发的完全相同，就当作已经发了。
+  403 这类明确的拒绝不重试，直接报错退出（1）。
 
 行为上的变化及其规模见 §11：有合并冲突的 PR 得不到推荐；signal 文件要在每一个接收 PR 的分支上；推荐取决于 signal 跑不跑；
 打到非默认分支的 PR 按默认分支的历史和布局推荐。
@@ -496,6 +542,10 @@ action 一侧的改动：
 - `pull_request_target` 在 ASF 仓库里技术上还没全停：当天 kafka、lucene、superset、camel、beam 等仓库仍有该事件的运行。
   iotdb 的 18 个 workflow 都不用它，最后一个（`greetings.yml`）在 2026-02-24 被删。
 - iotdb 全量检出在 runner 上约 22–28 秒（取自它自己的 workflow），有 326 个打开的 PR（11-25 数到 321 个）。
+- **外部贡献者的运行要不要批准**：政策写的默认值是「一律要批准」，仓库要改成「只第一次要批准」得开 Infra 的 Jira 工单，
+  并附上邮件列表里 PMC 共识投票的链接。iotdb 当前是哪一种，仓库设置不公开，从外面看不出来（§11）。
+- **远程 action 要先进允许名单**：名单的真源是 `apache/infrastructure-actions` 的 `actions.yml`，由它生成 `approved_patterns.yml`
+  供整个 ASF 组织使用；加条目要向该仓库开 PR，过安全审查，并由其维护者批准。
 
 核对政策页面时踩的坑：网页阅读器的 Markdown 转换把「A safer replacement for pull_request_target」整节丢了，
 一度以为之前看到的条文是编造的。这类条文要以 curl 取回的原始 HTML 为准。
@@ -536,6 +586,29 @@ action 一侧的改动：
 | — | 查找命令没写 `--limit` | 加 `--limit 100`；写进测试 |
 
 另外做了一次变异检查（脚本没有入库）：对三个 workflow 文件、`action.yml`、`action.py` 和 README 里的代码块逐处改动
-67 处，每一处都有测试失败。第一遍有一处漏网：`workflow-example.yml` 里注释掉的 vendored 形态把 `actions/checkout`
-换成不带提交号的写法，没有测试失败。它是要被人照抄进带写权限的 job 的，所以补了一个测试，守着它的提交号与
-`action.yml` 用的是同一个，README 里那一段也一样。
+95 处，每一处都有测试失败。被改动的三个测试文件（`test_workflows.py`、`test_core.py`、`test_gh_integration.py`，118 个）全绿是基线。
+
+- 第一遍（67 处）有一处漏网：`workflow-example.yml` 里注释掉的 vendored 形态把 `actions/checkout` 换成不带提交号的写法，
+  没有测试失败。它是要被人照抄进带写权限的 job 的，所以补了一个测试，守着它的提交号与 `action.yml` 用的是同一个，
+  README 里那一段也一样。
+- 第二遍（95 处，`workflow_run` 写法改完之后）有一处漏网：「拿不准 PR 是否还开着」被改成「当作已关闭」，没有测试失败，
+  因为当时的用例只给了 `open`、`closed` 两种值。补上 state 为别的值和为空的两组用例后，这一组的 3 处变异都被抓住。
+
+**Codex，第二轮**（远程形态的提交 `acff3c9`，改完上面两轮的发现之后）：常规审查的结论是 `needs-attention`，5 条；
+对抗式审查的结论也是 `needs-attention`，10 条（高 4、中 5、低 1），其中 4 条与常规审查的重合，合计 11 个问题。
+「处理」一栏都是已完成的。
+
+| # | 发现 | 处理 |
+|---|---|---|
+| P1 / 高 | 按 head 提交搜到「恰好一个」不等于就是触发的那一个：两个 PR 共用 head、触发的那个在 `find` 之前关闭时，搜索只看打开的 PR，评论会落到另一个上；有上限的搜索也可能漏掉源头，得到与「作者又 push 了」一样的绿色跳过 | 查找结果分三种带标签的答案，多于一个时两个都不写；`--limit 1000`，列出的条数写进日志（§12.2）。GitHub 没有给出触发 PR 的关联（`github.event.pull_request` 为 null；`workflow_run.pull_requests` 对 fork PR 是空的），没有别的办法确认，所以是「存疑就不写」 |
+| P2 / 高 | `/user` 读不到时，把任何 `[bot]` 账号、标题相同的评论当成自己的，去重时可能编辑或删掉别的机器人的评论 | 编辑成功才算证明是自己的；编辑被拒就改为新建，什么都不删；编辑成功后只删除与被编辑的那条同一作者的评论（§12.2）。假 API 按「只有作者能编辑评论」模拟，有测试 |
+| P2 / 中 | `recommend` 排队期间作者又 push 或 PR 被关闭：可能写到已关闭的 PR 上 | 读任何东西之前先查 `state`，不是 `open` 就退出（§12.2） |
+| P2 / 中（同上） | 排队期间 head 前进：旧的 signal 会对着新的 head 写 | 没有改成「把 head 传进去、不同就跳过」。action 不使用 signal 里的 head：它从 API 读 PR 此刻的文件和状态，所以写的是新 head 的推荐，与新 head 自己那次运行要写的相同；那次运行排在同一个并发组里，会把评论再更新一遍，已请求的 reviewer 不会重复请求。跳过能省一次计算，代价是 head 推进后带冲突的 push 从此得不到推荐（那种 push 没有 signal），而排到以后读到的内容本来就是对的 |
+| P2 / 中 | `synchronize` 之后重算，当前 PR 上一轮请求的 reviewer 计入自己的负载而被降权，每 push 一次多请求一批人 | 负载里不计当前 PR 自己的请求（§10.2）；有测试 |
+| P3 | `isdecimal()` 放行非 ASCII 数字：`٠` 通过「不全为零」的检查，变成 PR 0 | 改为正则（ASCII 数字、无前导零、最多 12 位）；有测试 |
+| 高 | 远程 action 在 ASF 仓库里被允许名单拦下，文档没提 | README 与 §11、§12.2 写上允许名单的规则；listener 示例和 README 给出等价的本地写法 |
+| 高 | `action.yml` 的输入说明和报错提示建议 fork PR 改用 PAT 或 App token | 去掉。按 ASF 政策，带写权限的 workflow 不跟着 PR 走；`workflow_run` 写法下 fork PR 用的就是默认分支 job 里的 `GITHUB_TOKEN` |
+| 中 | POST 的应答丢了之后，`gh_api` 的重试会再发一条 | POST 不带重试地发；失败且是瞬时错误时，先列出评论，正文相同的就当作已经发了；明确的拒绝不重试（§12.2）。有测试 |
+| 中 | `workflow_run` 下 checkout 的 `ref` 是 `github.ref`（分支名），job 排队期间分支前进时检出的不是 listener 所在的提交 | 改为 `github.sha`（这次运行的提交）；`pull_request_target` 下不变。评论里的说明行按读到的内容改写（§4） |
+| 中 | `test_workflows.py` 对特权 job 的触发条件只比较了 `if:` 的前缀，接上一个恒真的子句不会被发现 | 已随上面代码审查第 14 条改为逐行比较 |
+| 低 | README 把 fork PR 没有运行记录归因于「等批准」，没有证据；101 个里有一个没交代；ASF 的默认值是「一律要批准」而不是「第一次要批准」 | 在 iotdb 上全量测量后重写归因（§11）：延迟的原因没有记录，写的是「可能的原因」；合并状态未知的那 1 个写上了；默认值改正 |

@@ -63,7 +63,9 @@ class FakeGitHub:
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
         self.delete_status = 200
-        self.fail_queue: list[tuple[str, int, int]] = []   # (path substring, status, times)
+        # (what "<method> <path>" must contain, status, for how many requests)
+        self.fail_queue: list[tuple[str, int, int]] = []
+        self.drop_answer = ""        # path substring: the next write to it is done, but not answered
         self.requests: list[tuple[str, str, object]] = []  # (method, path, parsed body | None)
 
     # ---------- lifecycle ----------
@@ -77,6 +79,12 @@ class FakeGitHub:
                 body = json.loads(raw) if raw else None
                 fake.requests.append((self.command, self.path, body))
                 status, payload, link = fake.route(self.command, self.path, body)
+                if fake.drop_answer and self.command != "GET" and fake.drop_answer in self.path:
+                    # Carried out, but the client is left without an answer, as
+                    # when the connection drops after GitHub did the work.
+                    fake.drop_answer = ""
+                    self.close_connection = True
+                    return
                 data = b"" if status == 204 else json.dumps(payload).encode("utf-8")   # 204 has no body
                 self.send_response(status)
                 if status != 204:
@@ -117,15 +125,16 @@ class FakeGitHub:
         for verb, pattern, name in ROUTES:
             m = re.match(pattern, parsed.path)
             if m and verb == method:
-                queued = self._pop_failure(parsed.path)
+                queued = self._pop_failure(method, parsed.path)
                 if queued:
                     return queued, _error(queued, f"injected {queued}"), ""
                 return getattr(self, "_" + name)(m, parsed, query, body or {})
         return 404, _error(404, "Not Found"), ""
 
-    def _pop_failure(self, path: str) -> int | None:
+    def _pop_failure(self, method: str, path: str) -> int | None:
+        """The status queued for the next request whose "<method> <path>" holds `part`."""
         for i, (part, status, times) in enumerate(self.fail_queue):
-            if part in path and times > 0:
+            if part in f"{method} {path}" and times > 0:
                 if times == 1:
                     self.fail_queue.pop(i)
                 else:
@@ -149,8 +158,8 @@ class FakeGitHub:
 
     def _pull(self, m, parsed, query, body):
         return 200, {
-            "number": self.pull["number"], "user": {"login": self.pull["user"],
-                                                     "type": self.pull.get("user_type")},
+            "number": self.pull["number"], "state": self.pull.get("state", "open"),
+            "user": {"login": self.pull["user"], "type": self.pull.get("user_type")},
             "created_at": self.pull["created_at"], "draft": self.pull.get("draft", False),
             "changed_files": self.pull["changed_files"],
             "base": {"ref": self.pull.get("base_ref", "main")},
@@ -212,11 +221,18 @@ class FakeGitHub:
         self.comments.append(comment)
         return 201, {"id": comment["id"]}, ""
 
+    def _owned(self, login: str) -> bool:
+        """Whether the account behind the token wrote as `login`."""
+        me = self.token_login.lower()
+        return login.lower() in (me, f"{me}[bot]")
+
     def _edit_comment(self, m, parsed, query, body):
         if self.comment_status != 200:
             return self.comment_status, _error(self.comment_status, READ_ONLY), ""
         for c in self.comments:
             if c["id"] == int(m.group(1)):
+                if not self._owned(c["user"]):        # only its author may edit a comment
+                    return 403, _error(403, "Forbidden"), ""
                 c["body"] = body["body"]
         return 200, {"id": int(m.group(1))}, ""
 

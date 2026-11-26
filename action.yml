@@ -10,15 +10,14 @@ inputs:
   github-token:
     description: >-
       Token with pull-requests: write. Pass secrets.GITHUB_TOKEN on
-      pull_request_target and workflow_run. On pull_request, PRs from forks
-      need a PAT or a GitHub App token instead: GITHUB_TOKEN is read-only for
-      those.
+      pull_request_target and workflow_run. On pull_request, GITHUB_TOKEN is
+      read-only for PRs from forks: use one of the other two triggers for those.
     required: true
   pull-request-number:
     description: >-
       Number of the pull request. Left out, it is taken from the event
-      (pull_request_target, pull_request). A workflow_run event carries no
-      pull request, so a workflow_run workflow has to pass the number.
+      (pull_request_target, pull_request). A workflow_run event has no
+      pull_request field, so a workflow_run workflow has to pass the number.
     required: false
     default: ''
   top-n:
@@ -56,10 +55,14 @@ runs:
         # history must be that of the branch the PR targets, and code from the
         # PR must not be checked out at all. It can sit a few commits behind
         # the base branch's current tip.
-        # workflow_run: the event has no pull request, so the first part of
-        # the expression is empty and the default branch is checked out, the
-        # only branch such a workflow may check out.
-        ref: ${{ github.event.pull_request.base.sha || github.ref }}
+        # workflow_run and workflow_dispatch: the event has no pull_request,
+        # so github.sha is taken, the commit the run started from — on
+        # workflow_run the last commit of the default branch, the only branch
+        # such a workflow may check out, and what a checkout without `ref`
+        # takes as well. A commit, not a branch name: a branch is checked out
+        # at whatever its tip is when the job starts, and the job may have
+        # waited a long time.
+        ref: ${{ github.event.pull_request.base.sha || github.sha }}
         # History is read with local git only; the API goes through gh.
         persist-credentials: false
 

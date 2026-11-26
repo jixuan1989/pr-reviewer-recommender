@@ -31,9 +31,9 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 
 # Stands in for `gh pr list`, and for nothing else: any other call fails. What it
 # prints comes from the comma-separated plan in GH_PLAN, one entry per call: "!"
-# a failed query, "-" nothing found, "json" the pull requests in GH_JSON through
-# the jq filter the workflow passes, anything else is printed as it is. The
-# arguments of every call go to GH_ARGS, calls separated by \036 and words by \031.
+# a failed query, "json" the pull requests in GH_JSON through the jq filter the
+# workflow passes, anything else is printed as it is. The arguments of every
+# call go to GH_ARGS, calls separated by \036 and words by \031.
 STUB_GH = """#!/bin/sh
 n=$(cat "$GH_CALLS" 2>/dev/null || echo 0)
 n=$((n + 1))
@@ -48,9 +48,8 @@ if [ "$answer" = json ]; then
     [ "$1" = "--jq" ] && break
     shift
   done
-  printf '%s' "$GH_JSON" | jq "${2:-.}"
+  printf '%s' "$GH_JSON" | jq -r "${2:-.}"   # gh prints an answer that is a string raw
 else
-  [ "$answer" = "-" ] && answer=""
   echo "$answer"
 fi
 """
@@ -160,10 +159,11 @@ def test_privileged_workflow_runs_from_the_signal_only_and_only_for_a_pull_reque
     assert [line for line in trigger if line] == ["on:", "  workflow_run:",
                                                  f'    workflows: ["{signal_name}"]', "    types: [completed]"]
 
-    # The `if:` right under the first job, as a whole: only a run of the signal
-    # workflow that a pull request started, and that finished normally.
-    assert _job(PRIVILEGED, "find")[:4] == [
-        "  find:",
+    # The `if:` of the first job, as a whole: nothing can be added to it —
+    # not a clause that makes it true for any other run, nor a second
+    # condition that hides the first. (The second job's is one line, listed
+    # among its keys further down.)
+    assert _block(_job(PRIVILEGED, "find"), "    if: >-") == [
         "    if: >-",
         "      github.event.workflow_run.event == 'pull_request' &&",
         "      github.event.workflow_run.conclusion == 'success'",
@@ -194,26 +194,44 @@ def test_each_job_gets_only_what_it_needs_and_the_event_contributes_three_fields
     assert len(re.findall(r"github\.event", "\n".join(find + recommend))) == 3   # and of the event, nothing else
 
 
+# The jq filter as the workflow writes it: single-quoted, the head commit spliced
+# in through double quotes.
+FILTER = [
+    '[.[] | select(.headRefOid == "\'"$HEAD_SHA"\'")] as $hit',
+    '| if ($hit | length) == 1 then "number:\\($hit[0].number)"',
+    'elif ($hit | length) > 1 then "several:\\($hit | map(.number) | sort | join(","))"',
+    'else "none:\\(length)" end',
+]
 LOOKUP_SCRIPT = [
     '[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head sha is not a commit SHA"; exit 1; }',
-    "PR=",
+    "filter='" + FILTER[0],
+    *FILTER[1:-1],
+    FILTER[-1] + "'",
+    "found=none:0",
     "for attempt in 1 2 3; do",
     '[ "$attempt" = 1 ] || sleep 10',
-    'PR=$(gh pr list -R "$REPO" --state open --search "$HEAD_SHA" \\',
-    "--json number,headRefOid --limit 100 \\",
-    '--jq "[.[] | select(.headRefOid == \\"$HEAD_SHA\\")] | if length == 1 then .[0].number else empty end")',
-    '[ -n "$PR" ] && break',
+    'found=$(gh pr list -R "$REPO" --state open --search "$HEAD_SHA" \\',
+    "--json number,headRefOid --limit 1000 --jq \"$filter\")",
+    'case "$found" in none:*) ;; *) break ;; esac',
     "done",
-    '[ -n "$PR" ] || echo "no single open pull request with head $HEAD_SHA: nothing to recommend"',
+    "PR=",
+    'case "$found" in',
+    "number:*) PR=${found#number:} ;;",
+    'several:*) echo "no single open pull request with head $HEAD_SHA: ${found#several:} share it, '
+    'and nothing tells which one started this run: nothing to recommend" ;;',
+    'none:*) echo "no open pull request with head $HEAD_SHA among the ${found#none:} the search listed: '
+    'nothing to recommend" ;;',
+    '*) echo "::error::unexpected answer from gh: $found"; exit 1 ;;',
+    "esac",
     'echo "number=$PR" >> "$GITHUB_OUTPUT"',
 ]
 
 # What the lookup hands `gh` once the shell has read LOOKUP_SCRIPT.
 LOOKUP_ARGV = [
     "pr", "list", "-R", "o/r", "--state", "open", "--search", SHA,
-    "--json", "number,headRefOid", "--limit", "100",
+    "--json", "number,headRefOid", "--limit", "1000",
     # the shell has put the head commit into the filter, inside the quotes
-    "--jq", f'[.[] | select(.headRefOid == "{SHA}")] | if length == 1 then .[0].number else empty end',
+    "--jq", "\n".join(line.replace('"\'"$HEAD_SHA"\'"', f'"{SHA}"') for line in FILTER),
 ]
 
 
@@ -245,7 +263,7 @@ def test_the_job_that_writes_waits_for_the_number_and_runs_the_action_only():
     assert _block(find, "    outputs:")[1:] == ["      number: ${{ steps.pr.outputs.number }}"]
     step = _block(recommend, "      - uses: OWNER/pr-reviewer-recommender@FULL_COMMIT_SHA")
     assert [line for line in recommend if line.strip().startswith("- ")] == [step[0]]   # the only step
-    assert step[1:] == [
+    assert [line for line in step[1:] if line] == [
         "        with:",
         "          github-token: ${{ secrets.GITHUB_TOKEN }}",
         "          pull-request-number: ${{ needs.find.outputs.number }}",
@@ -315,17 +333,33 @@ NOT_FOUND = "number=\n"
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-@pytest.mark.parametrize("plan, written, asked", [("42", "number=42\n", 1), ("-,7", "number=7\n", 2),
-                                                  ("-,-,-", NOT_FOUND, 3)])
+@pytest.mark.parametrize("plan, written, asked", [("number:42", "number=42\n", 1),
+                                                  ("none:0,number:7", "number=7\n", 2),
+                                                  ("none:3,none:3,none:3", NOT_FOUND, 3)])
 def test_lookup_asks_again_and_reports_when_there_is_no_pull_request(tmp_path, plan, written, asked):
     """GitHub's search can take a moment to list a pull request that was just
     opened: an empty first answer is not yet "the author pushed again"."""
     proc, output, argv = _run_lookup(tmp_path, plan, SHA)
     assert (proc.returncode, output) == (0, written)
-    assert ("nothing to recommend" in proc.stdout) == (written == NOT_FOUND)
+    # Not found says so, and how many the search did list: a search that came
+    # back short would show here, and not read as "the author pushed again".
+    assert proc.stdout.strip().splitlines() == ([] if written != NOT_FOUND else
+                                                [f"no open pull request with head {SHA} among the 3 the search listed: "
+                                                 "nothing to recommend"])
     # The same complete query every time: this repository, open pull requests,
-    # the head commit, both fields the filter needs, 100 of them.
+    # the head commit, both fields the filter needs, 1000 of them.
     assert argv == [LOOKUP_ARGV] * asked and proc.stderr == ""
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("answer", ["", "bogus"])
+def test_lookup_fails_when_gh_answers_something_else(tmp_path, answer):
+    """The filter names every case it knows. Anything else — nothing at all,
+    an error on stdout — is not "no pull request": the run must fail."""
+    proc, output, argv = _run_lookup(tmp_path, answer, SHA)
+    assert proc.returncode != 0 and output == ""
+    assert proc.stdout.rstrip("\n") == f"::error::unexpected answer from gh: {answer}"
+    assert len(argv) == 1
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
@@ -339,7 +373,7 @@ def test_lookup_fails_when_the_search_fails(tmp_path):
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 def test_lookup_stops_at_a_head_that_is_not_a_commit_sha(tmp_path):
-    proc, output, argv = _run_lookup(tmp_path, "42", "abc; echo pwned")
+    proc, output, argv = _run_lookup(tmp_path, "number:42", "abc; echo pwned")
     assert proc.returncode != 0 and output == ""
     assert "::error::" in proc.stdout and "pwned" not in proc.stdout + proc.stderr
     assert argv == []                                 # the head was not passed to anything
@@ -350,19 +384,24 @@ def _candidates(*pairs):
     return json.dumps([{"number": number, "headRefOid": head} for number, head in pairs])
 
 
+SEVERAL = f"no single open pull request with head {SHA}: 8,42 share it, and nothing tells which one started this run: " \
+          "nothing to recommend"
+NONE_2 = f"no open pull request with head {SHA} among the 2 the search listed: nothing to recommend"
+
+
 @pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
-@pytest.mark.parametrize("candidates, written", [
-    (_candidates((42, SHA)), "number=42\n"),                                   # one pull request has this head
-    (_candidates((7, "f" * 40), (42, SHA), (9, "a" * 40)), "number=42\n"),      # among others found by the search
-    (_candidates((42, "f" * 40), (42, SHA[:-1] + "0")), NOT_FOUND),            # the head is compared in full
-    (_candidates((7, SHA), (8, SHA)), NOT_FOUND),                              # two pull requests have it: neither
+@pytest.mark.parametrize("candidates, written, asked, said", [
+    (_candidates((42, SHA)), "number=42\n", 1, []),                                   # one pull request has this head
+    (_candidates((8, "f" * 40), (7, "a" * 40), (42, SHA)), "number=42\n", 1, []),     # among others the search found
+    (_candidates((42, "f" * 40), (42, SHA[:-1] + "0")), NOT_FOUND, 3, [NONE_2]),      # the head is compared in full
+    (_candidates((7, "f" * 40), (8, SHA), (42, SHA)), NOT_FOUND, 1, [SEVERAL]),       # two have it: neither, asked once
 ])
-def test_lookup_takes_a_pull_request_only_when_the_head_commit_names_one(tmp_path, candidates, written):
+def test_lookup_takes_a_pull_request_only_when_the_head_commit_names_one(tmp_path, candidates, written, asked, said):
     """The jq filter as the workflow writes it, run by jq on what the API answers."""
     proc, output, argv = _run_lookup(tmp_path, "json", SHA, candidates)
     assert (proc.returncode, output) == (0, written)
-    assert len(argv) == (1 if written != NOT_FOUND else 3)
-    assert ("nothing to recommend" in proc.stdout) == (written == NOT_FOUND)
+    assert len(argv) == asked
+    assert (proc.stdout.rstrip("\n").split("\n") if proc.stdout else []) == said and proc.stderr == ""
 
 
 def test_the_action_is_pinned_and_gets_the_number_it_was_given():
@@ -374,23 +413,92 @@ def test_the_action_is_pinned_and_gets_the_number_it_was_given():
             assert re.fullmatch(pinned, ref), f"{name}: {ref}"
 
 
-def test_the_vendored_form_pins_its_checkout_to_the_commit_action_yml_pins():
-    """The vendored form is in the example as comments, and in README, for
-    whoever uses it to copy. Its checkout runs in the job that holds the token,
-    so it is held to the commit `action.yml` holds itself to."""
-    action = (ROOT / "action.yml").read_text(encoding="utf-8")
-    own = re.search(r"uses:\s*(actions/checkout@[0-9a-f]{40})", action)
-    assert own, "action.yml does not pin actions/checkout to a commit"
-    shown = [line for line in _body(LEGACY) if "uses: actions/checkout@" in line]
-    shown += [line for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+def _vendored_steps(name: str) -> list[list[str]]:
+    """The steps an example shows commented out, each as it would read without
+    its `#`: the step, and what is indented under it."""
+    out: list[list[str]] = []
+    for line in _body(name):
+        m = re.match(r"^\s*# (- .*)$", line)
+        if m:
+            out.append([m.group(1)])
+        elif out and re.match(r"^\s*#\s{3,}\S", line):   # under a commented step, past its level
+            out[-1].append(re.sub(r"^\s*#\s*", "", line))
+    return out
+
+
+def test_the_vendored_form_is_comments_only_and_gets_what_the_remote_step_gets():
+    """For whoever copies the vendored form. Under pull_request_target the local
+    action is read from the commit the job checks out, so the form there names
+    `ref:`: the PR's base commit. Under workflow_run the job runs from the
+    default branch and a checkout without `ref:` takes the commit of the run; a
+    branch name there would follow the tip the branch has when the job starts.
+    Both pass the action what the remote step next to them passes."""
+    own = re.search(r"uses:\s*(actions/checkout@[0-9a-f]{40})",
+                    (ROOT / "action.yml").read_text(encoding="utf-8")).group(1)
+    for name, ref, inputs in (
+        (LEGACY, ["ref: ${{ github.event.pull_request.base.sha }}"],
+         ["github-token: ${{ secrets.GITHUB_TOKEN }}"]),
+        (PRIVILEGED, [],
+         ["github-token: ${{ secrets.GITHUB_TOKEN }}", "pull-request-number: ${{ needs.find.outputs.number }}"]),
+    ):
+        job = _job(name, "recommend")                 # the lines that run
+        assert "checkout" not in "\n".join(job)      # nothing of the vendored form is among them
+        steps = _vendored_steps(name)
+        assert [step[0] for step in steps] == [f"- uses: {own}  # v4", "- uses: ./.github/actions/reviewer-recommender"]
+        assert steps[0][1:] == ["with:", *ref, "fetch-depth: 0", "persist-credentials: false"]
+        assert steps[1][1:] == ["with:", *inputs]
+        remote = _block(job, "      - uses: OWNER/pr-reviewer-recommender@FULL_COMMIT_SHA")
+        assert [line.strip() for line in remote[1:] if line.strip() and not line.strip().startswith("#")] == \
+            ["with:", *inputs]
+
+
+def test_every_checkout_shown_for_the_vendored_form_is_pinned_to_the_commit_action_yml_pins():
+    """Its checkout runs in the job that holds the token, so it is held to the
+    commit `action.yml` holds itself to — in the examples, and on the page."""
+    own = re.search(r"uses:\s*(actions/checkout@[0-9a-f]{40})",
+                    (ROOT / "action.yml").read_text(encoding="utf-8")).group(1)
+    shown = [(name, line) for name in (PRIVILEGED, LEGACY) for line in _body(name) if "uses: actions/checkout@" in line]
+    shown += [("README.md", line) for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
               if "uses: actions/checkout@" in line]
-    assert len(shown) == 2                             # once in the example, once in README
-    for line in shown:
-        assert re.search(rf"uses:\s*{own.group(1)}(\s|$)", line), line
+    # Once per form shown: the vendored step of each example, and on the page the
+    # two pull_request_target blocks, the listener with that step in comments,
+    # and the block of the vendored step itself.
+    assert [name for name, _ in shown] == [PRIVILEGED, LEGACY, "README.md", "README.md", "README.md"]
+    for _, line in shown:
+        assert re.search(rf"uses:\s*{own}(\s|$)", line), line
+
+
+def _plain(block: str) -> list[str]:
+    """A workflow block without what does not run: comment lines, a comment at
+    the end of a line, blank lines, indentation."""
+    out = []
+    for line in block.splitlines():
+        line = (re.split(r"\s+#", line, maxsplit=1)[0] if "#" in line else line).strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out
+
+
+def _readme_blocks() -> list[str]:
+    return re.findall(r"```yaml\n(.*?)\n```", (ROOT / "README.md").read_text(encoding="utf-8"), flags=re.S)
 
 
 def test_readme_shows_the_two_workflows_as_they_are():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    shown = re.findall(r"```yaml\n(.*?)\n```", readme, flags=re.S)
+    shown = _readme_blocks()
     for name in (SIGNAL, PRIVILEGED):
         assert shown.count("\n".join(_body(name))) == 1, f"README.md does not show {name} as it is, once"
+
+
+def test_readme_shows_the_pull_request_target_example_as_it_is():
+    """That one is shown shortened, with remarks at the ends of its lines: what
+    runs is the same, line for line."""
+    remote, vendored, *_ = _readme_blocks()
+    assert _plain(remote) == _plain("\n".join(_body(LEGACY)))
+    assert _plain(vendored)[1:] == _plain("\n".join(line for step in _vendored_steps(LEGACY) for line in step))
+    assert _plain(vendored)[:1] == ["steps:"]
+
+
+def test_readme_shows_the_vendored_form_for_workflow_run_as_the_example_does():
+    *_, listener_vendored = _readme_blocks()
+    assert _plain(listener_vendored)[1:] == _plain("\n".join(line for step in _vendored_steps(PRIVILEGED) for line in step))
+    assert _plain(listener_vendored)[:1] == ["steps:"] and "ref:" not in _plain(listener_vendored)

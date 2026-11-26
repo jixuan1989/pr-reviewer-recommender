@@ -235,12 +235,14 @@ def test_existing_comments_are_recognised_by_marker_and_our_author(fake_gh):
         {"id": 3, "user": "github-actions[bot]", "body": "plain bot comment"},
         {"id": 4, "user": "Alice", "body": MARKER + "\nmine"},
     ]
-    find = lambda me: action._existing_comment_ids(OWNER, NAME, NUMBER, me)  # noqa: E731
-    assert find("alice") == [4]                  # a user token: that account's comments
+    find = lambda me: [(c.id, c.login) for c in action._existing_comments(OWNER, NAME, NUMBER, me)]  # noqa: E731
+    assert find("alice") == [(4, "alice")]       # a user token: that account's comments
     assert find("u") == []                       # that account has none: never somebody else's
-    assert find("someone") == [1]                # whoever holds the token owns the comment
-    assert find("github-actions") == [2]         # an app token reading `/user`: "<app>[bot]"
-    assert find(None) == [2]                     # `/user` refused: any bot account
+    assert find("someone") == [(1, "someone")]   # whoever holds the token owns the comment
+    assert find("github-actions") == [(2, "github-actions[bot]")]   # an app token reading `/user`: "<app>[bot]"
+    assert find(None) == [(2, "github-actions[bot]")]                # `/user` refused: any bot account
+    mine = action._existing_comments(OWNER, NAME, NUMBER, "alice")
+    assert [c.id for c in mine] == [4] and mine[0].body == MARKER + "\nmine"   # oldest first, with the text
 
 
 # ---------- the action, end to end ----------
@@ -363,6 +365,8 @@ def test_action_exits_nonzero_when_the_comment_cannot_be_posted(scenario, capsys
     err = capsys.readouterr().err
     assert "(HTTP 403)" in err and "pull_request_target" in err
     assert scenario.comments == []
+    # A refusal is an answer, not a lost one: asked once.
+    assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
 
 
 def test_action_comment_only_mode(scenario, monkeypatch):
@@ -420,6 +424,82 @@ def test_action_leaves_one_comment_when_overlapping_runs_posted_two(scenario, ca
     assert scenario.comments[-1]["body"].startswith(MARKER)
 
 
+def _issue_writes(fake: FakeGitHub) -> list[tuple[str, str]]:
+    """Writes to comments: the review requests are not among them."""
+    return [(method, path) for method, path in _no_writes(fake) if "issues" in path]
+
+
+def test_action_posts_a_new_comment_when_it_cannot_edit_the_one_it_found(scenario, capsys):
+    """The account behind the token is unknown (`/user` refused), so a comment
+    of any bot under our title passes for ours — and the newest here is another
+    tool's. GitHub lets none but the author edit a comment: the refusal is the
+    proof that it is not ours. A new one is posted, and nothing of that other
+    author's is edited or taken out."""
+    scenario.comments = [{"id": 55, "user": "github-actions[bot]", "body": MARKER + "\nours, the earlier run"},
+                         {"id": 56, "user": "other-tool[bot]", "body": MARKER + "\ntheirs"}]
+    scenario.fail_queue.append(("/user", 403, 1))
+    assert action.main() == 0
+    assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/56"),
+                                       ("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
+    assert [c["id"] for c in scenario.comments] == [55, 56, 100]
+    assert scenario.comments[1]["body"] == MARKER + "\ntheirs"                 # as it was
+    assert "note: could not update recommendation comment 56 in place (Forbidden (HTTP 403)); " \
+        "posting a new one" in capsys.readouterr().out
+
+
+def test_action_takes_out_only_what_the_edited_comment_s_author_wrote(scenario, capsys):
+    """Account unknown again, and this time our comment is the newer one. The
+    older one under our title is another bot's: the edit of ours proves whose
+    ours is, and says nothing about theirs."""
+    scenario.comments = [{"id": 55, "user": "other-tool[bot]", "body": MARKER + "\ntheirs"},
+                         {"id": 56, "user": "github-actions[bot]", "body": MARKER + "\nours"}]
+    scenario.fail_queue.append(("/user", 403, 1))
+    assert action.main() == 0
+    assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/56")]
+    assert [c["id"] for c in scenario.comments] == [55, 56]
+    assert scenario.comments[0]["body"] == MARKER + "\ntheirs"
+    assert "note: left recommendation comment 55 by @other-tool[bot] alone" in capsys.readouterr().out
+
+
+def test_action_posts_again_when_its_comment_vanished_before_it_could_be_edited(scenario, capsys):
+    """Listed, then deleted by somebody in the moment before the edit. The
+    recommendation still goes up."""
+    scenario.comments = [{"id": 55, "user": "github-actions[bot]", "body": MARKER + "\nold"}]
+    scenario.fail_queue.append(("issues/comments/55", 404, 1))
+    assert action.main() == 0
+    assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/55"),
+                                       ("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
+    assert scenario.comments[-1]["id"] == 100 and REQUESTED in scenario.comments[-1]["body"]
+    assert "note: could not update recommendation comment 55 in place (injected 404 (HTTP 404)); " \
+        "posting a new one" in capsys.readouterr().out
+
+
+def test_action_does_not_post_twice_when_the_answer_to_its_comment_was_lost(scenario, monkeypatch, capsys):
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)      # the wait before the second look
+    """GitHub created the comment and the answer never arrived. Sent again, the
+    POST would leave two from one job; so the comments are listed first, and
+    one of ours with exactly that body is the comment of this run."""
+    scenario.drop_answer = f"/issues/{NUMBER}/comments"
+    assert action.main() == 0
+    assert [method for method, _ in _issue_writes(scenario)] == ["POST"] and len(scenario.comments) == 1
+    assert "posted recommendation comment 100 (the answer to the request was lost)" in capsys.readouterr().out
+
+
+def test_action_sends_the_comment_again_when_the_first_try_did_not_land(scenario, monkeypatch, capsys):
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.fail_queue.append((f"POST /{SLUG}/issues/{NUMBER}/comments", 502, 1))
+    assert action.main() == 0
+    assert [method for method, _ in _issue_writes(scenario)] == ["POST", "POST"] and len(scenario.comments) == 1
+    assert "posted recommendation comment 100" in capsys.readouterr().out
+
+
+def test_action_fails_when_the_comment_does_not_land_three_times(scenario, monkeypatch):
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.fail_queue.append((f"POST /{SLUG}/issues/{NUMBER}/comments", 502, 99))
+    assert action.main() == 1
+    assert [method for method, _ in _issue_writes(scenario)] == ["POST"] * 3 and scenario.comments == []
+
+
 def test_action_goes_on_when_an_old_comment_cannot_be_taken_out(scenario, capsys):
     scenario.delete_status = 403
     scenario.comments = [{"id": 55, "user": "github-actions[bot]", "body": MARKER + "\nthe earlier run"},
@@ -433,15 +513,17 @@ def test_action_goes_on_when_an_old_comment_cannot_be_taken_out(scenario, capsys
 
 def test_action_names_the_branch_it_read_when_it_is_not_the_one_targeted(scenario, monkeypatch, capsys):
     """Under workflow_run the default branch is what is on disk, whatever branch
-    the PR targets: the modules are looked up in that tree, and the history is
-    that of that branch. The comment says so."""
+    the PR targets: the modules are looked up in that tree, and the commit
+    history is that of that branch. The comment says so, and no more than that:
+    the merged PRs the review records come from are the repository's."""
     scenario.pull["base_ref"] = "release/2.0"
     monkeypatch.setenv("BASE_REF", "main")
     assert action.main() == 0
     lines = scenario.comments[0]["body"].splitlines()
     assert lines[:5] == [MARKER, "", "This PR touches `java/a` and `java/b`.", "",
-                         "> ℹ️ Based on `main`, not on `release/2.0`, the branch this PR targets. "
-                         "The modules and the reviewers are those of `main`."]
+                         "> ℹ️ Based on `main`, not on `release/2.0`, the branch this PR targets: "
+                         "the modules and the commit history are those of `main`. "
+                         "The review records are those of the whole repository."]
     assert "note: the pull request targets release/2.0 and main is what is on disk: " \
         "the modules and the history are those of the latter" in capsys.readouterr().out
 
@@ -475,6 +557,42 @@ def test_action_weighs_pending_reviews(scenario):
     assert "2 reviews pending" in body
 
 
+def test_action_does_not_count_the_reviews_this_pull_request_is_waiting_on(scenario):
+    """The first run requested alice. Were the requests this PR itself holds to
+    count as her workload, the next run on the same modules would demote her
+    and, ranks being close, request other people on top: one push, one more
+    reviewer."""
+    scenario.open_prs = [{"number": NUMBER, "requested_reviewers": [{"login": "alice"}]}]
+    assert action.main() == 0
+    body = scenario.comments[0]["body"]
+    assert _reviewers(body) == ["@alice", "@BobHu", "@carol"] and "pending" not in body
+    assert [b["reviewers"] for _, b in scenario.calls("POST", "requested_reviewers")] == \
+        [["alice"], ["bobhu"], ["carol"]]
+
+
+def test_action_leaves_a_pull_request_that_is_no_longer_open_alone(scenario, capsys):
+    """Under workflow_run the job of a run can wait a long time for its turn on
+    a pull request, and its author may close or merge it meanwhile (a merged PR
+    is closed, to the API). The action reads the PR as it is then, and writes
+    nothing: no request, no comment."""
+    scenario.pull["state"] = "closed"
+    assert action.main() == 0
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    assert scenario.calls("GET", "/files") == []            # nothing else was even read
+    assert f"PR #{NUMBER}: not open any more (GitHub says closed), nothing to recommend" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state", ["locked", ""])        # not documented by GitHub; and missing altogether
+def test_action_fails_when_it_cannot_tell_whether_the_pull_request_is_open(scenario, capsys, state):
+    """A state GitHub does not document is no answer to go on: taken for closed
+    it would skip the recommendation without a word, taken for open it would write."""
+    scenario.pull["state"] = state
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    assert scenario.calls("GET", "/files") == []
+    assert f"the state of pull request 7 came back as {state!r}, not open or closed" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("user, kind", [("dependabot[bot]", None),      # says so in the name
                                         ("some-integration", "Bot")])   # only GitHub knows
 def test_action_ignores_pull_requests_opened_by_bots(scenario, user, kind):
@@ -494,6 +612,9 @@ def test_action_leaves_a_draft_alone_until_it_is_ready(scenario, capsys):
 
 
 @pytest.mark.parametrize("name, value", [("PR_NUMBER", "abc"), ("PR_NUMBER", "²"),   # a digit to isdigit(), not to int()
+                                         ("PR_NUMBER", "\u0660"),   # an Arabic-Indic zero: a digit to isdecimal() as well,
+                                         ("PR_NUMBER", "\u0661\u0662"),  # and so are these; int() reads them as 0 and 12
+                                         ("PR_NUMBER", "007"), ("PR_NUMBER", "1_0"), ("PR_NUMBER", "+7"),
                                          ("TOP_N", "three"), ("REQUEST_REVIEWERS", "maybe"), ("WINDOW_DAYS", "0")])
 def test_action_rejects_malformed_input(fake_gh, monkeypatch, capsys, name, value):
     monkeypatch.setenv("GITHUB_REPOSITORY", f"{OWNER}/{NAME}")
@@ -510,6 +631,7 @@ def test_action_rejects_malformed_input(fake_gh, monkeypatch, capsys, name, valu
     ("0", "PR_NUMBER must be the number of a pull request, not '0'"),
     ("#12", "PR_NUMBER must be the number of a pull request, not '#12'"),
     ("00", "PR_NUMBER must be the number of a pull request, not '00'"),
+    ("007", "PR_NUMBER must be the number of a pull request, not '007'"),
     pytest.param("9" * 5000, "PR_NUMBER must be the number of a pull request, not", id="long"),
 ])
 def test_action_says_what_is_wrong_with_the_pull_request_number(fake_gh, monkeypatch, capsys, value, complaint):

@@ -100,6 +100,13 @@ def gh_api(args: list[str], retries: int = 3, cwd: str | None = None) -> str:
     raise GhError(args, err, status)
 
 
+def is_transient(err: GhError) -> bool:
+    """Whether `gh_api` retries a request that failed this way (the answer
+    never arrived, or GitHub said "later"), as opposed to an answer GitHub will
+    give again."""
+    return _retryable(err.stderr, err.status)
+
+
 def _http_status(stderr: str) -> int | None:
     m = _STATUS_RE.search(stderr)
     return int(m.group(1)) if m else None
@@ -273,8 +280,12 @@ def review_signals(
     return decayed_counts(review_events(prs, mmap, cfg, ref), cfg, ref)
 
 
-def fetch_pending_reviews(owner: str, name: str) -> dict[str, int]:
-    """login -> number of open PRs currently waiting on their review (workload signal)."""
+def fetch_pending_reviews(owner: str, name: str, skip: int | None = None) -> dict[str, int]:
+    """login -> number of open PRs currently waiting on their review (workload signal).
+
+    `skip` leaves one pull request out. Run for PR X, the reviews X itself is
+    waiting on must not count against the people requested on it: on a re-run
+    they would rank lower, and other people be requested on top of them."""
     pending: dict[str, int] = defaultdict(int)
     page = 1
     while page <= 10:  # hard cap: 1000 open PRs
@@ -282,6 +293,8 @@ def fetch_pending_reviews(owner: str, name: str) -> dict[str, int]:
         if not isinstance(batch, list) or not batch:
             break
         for pr in batch:
+            if pr.get("number") == skip:
+                continue
             for rv in pr.get("requested_reviewers") or []:
                 login = (rv or {}).get("login")
                 if login:

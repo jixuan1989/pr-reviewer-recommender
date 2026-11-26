@@ -275,9 +275,11 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     write token, and nothing here is exercised by the other tests. Five
     properties are load-bearing and easy to undo with a well-meant edit: the
     checkout is of the PR's base commit (never the PR head) and, when the event
-    has no pull request, of the default branch; it leaves no credentials behind;
+    has no `pull_request` field, of the commit the run started from — a commit,
+    so that a job which waited cannot end up on a newer tip of the default
+    branch; it leaves no credentials behind;
     the checkout action is pinned to a commit; the pull request number can come
-    from an input, for the event that has none; and that input wins over the
+    from an input, for the event that carries no number; and that input wins over the
     event. Beyond that every input has to reach the action: one that is declared
     but not passed on would be a knob that silently does nothing, so each
     environment variable is compared with the one expression it must hold."""
@@ -285,7 +287,7 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     checkout = re.search(r"^[ \t]*uses:\s*(\S+)", text, flags=re.M)
     assert checkout and re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.group(1))
     assert re.findall(r"^[ \t]*ref:\s*(.+?)\s*$", text, flags=re.M) == [
-        "${{ github.event.pull_request.base.sha || github.ref }}"
+        "${{ github.event.pull_request.base.sha || github.sha }}"
     ]
     assert re.search(r"^[ \t]*persist-credentials:\s*false\s*$", text, flags=re.M)
     declared = text.split("\ninputs:", 1)[1].split("\nruns:", 1)[0]

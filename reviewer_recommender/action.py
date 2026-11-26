@@ -21,6 +21,10 @@ When the branch on disk is not the one the PR targets — a PR against a release
 branch, under `workflow_run` — the comment says so: the modules and the history
 are then those of the branch on disk.
 
+The pull request is read as it is when the action runs, not as it was when the
+run started: one whose job waited behind another finds it closed, and leaves
+it alone.
+
 Modes:
   dry-run                  print the comment and who would be requested
   request-reviewers=false  post (or update in place) the comment only
@@ -29,7 +33,9 @@ Modes:
 Reviewers are requested *before* the comment is rendered, and the comment
 reports what actually happened; it never claims a request that failed. A
 comment that cannot be posted is an error (exit 1) rather than a warning: a
-run that silently posts nothing looks like a run that worked.
+run that silently posts nothing looks like a run that worked. Nor does one
+job ever leave two: a comment is posted once per attempt at most, and a POST
+whose answer was lost is looked for before it is repeated.
 """
 from __future__ import annotations
 
@@ -40,6 +46,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,6 +63,7 @@ from .reviewlog import (
     gh_json,
     gh_json_values,
     is_bot_account,
+    is_transient,
     merge_identities,
     pr_files,
     review_signals,
@@ -84,16 +92,18 @@ def main() -> int:
     slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
     raw_number = os.environ.get("PR_NUMBER", "")
     pr_number = raw_number.strip()
-    # isdecimal, not isdigit: what int() takes is what isdecimal() allows,
-    # and isdigit() allows more, such as "²". The length and the zeros keep
-    # int() from raising further on (it has a limit on the digits it converts).
+    # ASCII digits and no leading zero: what a pull request number looks like.
+    # Not isdecimal(), which also takes other scripts' digits — the Arabic-Indic
+    # zero passes a check for "0" and int() turns it into pull request 0. The
+    # length also keeps int() from raising further on (it has a limit on the
+    # digits it converts).
     if "/" not in slug:
         print("error: GITHUB_REPOSITORY (owner/name) must be set", file=sys.stderr)
         return 2
     if raw_number == "":
         print("error: PR_NUMBER must be set: the number of the pull request", file=sys.stderr)
         return 2
-    if not pr_number.isdecimal() or len(pr_number) > 12 or not pr_number.strip("0"):
+    if not re.fullmatch(r"[1-9][0-9]{0,11}", pr_number):
         # Said here, before anything is read: a 404 further on would point at the token.
         print(f"error: PR_NUMBER must be the number of a pull request, not {raw_number!r}", file=sys.stderr)
         return 2
@@ -120,6 +130,16 @@ def main() -> int:
 def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, request: bool) -> int:
     workspace = Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd()).resolve()
     pr = _pr_info(owner, name, pr_number)
+    if pr["state"] not in ("open", "closed"):
+        # Not an answer to go on. Taken for closed it would skip the
+        # recommendation without a word; taken for open it would write.
+        raise GhError(["api", f"repos/{owner}/{name}/pulls/{pr_number}"],
+                      f"the state of pull request {pr_number} came back as {pr['state']!r}, not open or closed")
+    if pr["state"] != "open":
+        # Read as it is now, not as it was when the run started: under
+        # workflow_run the job of a run can wait a long time for its turn.
+        print(f"PR #{pr_number}: not open any more (GitHub says {pr['state']}), nothing to recommend")
+        return 0
     author = pr["author"]
     if author and is_bot_account({"login": author, "type": pr["authorType"]}, cfg):
         print(f"PR #{pr_number}: opened by a bot (@{author}), nothing to recommend")
@@ -168,7 +188,9 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
     )
 
     rsig = review_signals(fetch_merged_prs(owner, name, max_prs=HISTORY_PRS), mmap, cfg, ref)
-    pending = fetch_pending_reviews(owner, name)
+    # What this PR is waiting on does not count against the people requested on
+    # it, or a re-run would demote them and request other people on top.
+    pending = fetch_pending_reviews(owner, name, skip=pr_number)
     dep_adj = build_dep_graph(workspace, mmap).adj
     cands = recommend(modules, history, rsig, cfg, ref, pr_author=author or None,
                       dep_adj=dep_adj, pending=pending)
@@ -215,12 +237,15 @@ def _hint(err: GhError) -> str:
     if err.status == 403 and "rate limit" in low:
         return "GitHub rate limit reached; re-run the job later."
     if err.status in (403, 404):
+        # No way is pointed at a token from a secret: on `pull_request` a PR
+        # from a fork has no right to see one, and giving it one would hand
+        # the write token to a workflow the PR can change.
         return (
             "the token was not allowed to do this. On PRs opened from a fork, GITHUB_TOKEN is "
-            "read-only while the workflow runs on `pull_request`: trigger it on "
-            "`pull_request_target` instead (or on `workflow_run`, where the owner of the "
-            "repository does not allow that), or pass a PAT / GitHub App token (README, "
-            "\"Usage as a GitHub Action\"). Otherwise check the token has pull-requests: write."
+            "read-only while the workflow runs on `pull_request`: run the action on "
+            "`pull_request_target` instead, or on `workflow_run` where the owner of the "
+            "repository does not allow that (README, \"Usage as a GitHub Action\"). "
+            "Otherwise check the token has pull-requests: write."
         )
     return ""
 
@@ -228,16 +253,17 @@ def _hint(err: GhError) -> str:
 # ---------- pull request ----------
 
 def _pr_info(owner: str, name: str, pr_number: int) -> dict:
-    """author, createdAt, draft, changedFiles, the branch targeted and the
-    reviewers already requested."""
+    """state, author, createdAt, draft, changedFiles, the branch targeted and
+    the reviewers already requested."""
     data = gh_json([
         "api", f"repos/{owner}/{name}/pulls/{pr_number}", "--jq",
-        "{author: .user.login, authorType: .user.type, createdAt: .created_at,"
+        "{state: .state, author: .user.login, authorType: .user.type, createdAt: .created_at,"
         " draft: .draft, changedFiles: .changed_files, baseRef: .base.ref,"
         " reviewers: [.requested_reviewers[]?.login]}",
     ])
     reviewers = {r.lower() for r in data.get("reviewers") or [] if r}
     return {
+        "state": (data.get("state") or "").strip().lower(),
         "author": (data.get("author") or "").lower(),
         "authorType": data.get("authorType"),
         "createdAt": data["createdAt"],
@@ -301,6 +327,15 @@ def _reason(err: GhError) -> str:
 
 # ---------- comment ----------
 
+@dataclass(frozen=True)
+class Comment:
+    """A comment on the pull request that carries our title (or the one earlier
+    versions used)."""
+    id: int
+    login: str      # the author, lowercase
+    body: str
+
+
 def _token_login() -> str | None:
     """Account behind the token, when the token may read it. GITHUB_TOKEN may
     refuse (`403`); the caller then falls back to matching by bot author."""
@@ -311,20 +346,22 @@ def _token_login() -> str | None:
     return login.lower() or None
 
 
-def _existing_comment_ids(owner: str, name: str, pr_number: int, me: str | None) -> list[int]:
-    """Ids of the recommendation comments posted earlier, oldest first.
+def _existing_comments(owner: str, name: str, pr_number: int, me: str | None) -> list[Comment]:
+    """The comments posted earlier that may be ours, oldest first.
 
     "Ours" = starts with our title (or the one earlier versions used) and
     authored by the token's own account. When that account is unknown, any bot
     account counts: comments written with GITHUB_TOKEN belong to
-    `github-actions[bot]`, a GitHub App writes as `<app>[bot]`.
+    `github-actions[bot]`, a GitHub App writes as `<app>[bot]`. That is a guess
+    by author and title, and the caller treats it as one: only editing a
+    comment proves whose it is (GitHub lets none but its author do that).
     """
     titles = " or ".join(
         f"startswith({json.dumps(t, ensure_ascii=False)})" for t in (MARKER, *OLD_MARKERS)
     )
     rows = gh_json_values([
         "api", "--paginate", f"repos/{owner}/{name}/issues/{pr_number}/comments",
-        "--jq", f".[] | select(.body | {titles}) | {{id, login: .user.login}}",
+        "--jq", f".[] | select((.body // \"\") | {titles}) | {{id, login: .user.login, body}}",
     ])
     mine = []
     for c in rows:
@@ -335,7 +372,7 @@ def _existing_comment_ids(owner: str, name: str, pr_number: int, me: str | None)
         # `/user`, its comments are still authored as "<app>[bot]".
         ours = login in (me, f"{me}[bot]") if me is not None else login.endswith("[bot]")
         if ours:
-            mine.append(c["id"])
+            mine.append(Comment(int(c["id"]), login, c.get("body") or ""))
     return mine
 
 
@@ -348,20 +385,61 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str) -> None:
         f.write(body)
         path = f.name
     try:
-        earlier = _existing_comment_ids(owner, name, pr_number, _token_login())
-        if earlier:
-            gh_api(["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{earlier[-1]}",
+        me = _token_login()
+        earlier = _existing_comments(owner, name, pr_number, me)
+        if not earlier:
+            _create_comment(owner, name, pr_number, path, body, me)
+            return
+        newest = earlier[-1]
+        try:
+            gh_api(["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{newest.id}",
                     "-F", f"body=@{path}"])
-            print(f"updated recommendation comment {earlier[-1]} in place")
-        else:
-            gh_api(["api", "-X", "POST", f"repos/{owner}/{name}/issues/{pr_number}/comments",
-                    "-F", f"body=@{path}"])
-            print("posted recommendation comment")
-        for extra in earlier[:-1]:
-            _take_out(owner, name, extra)
+        except GhError as e:
+            # Not ours after all — the account behind the token is unknown and
+            # another bot writes under our title — or gone since it was listed.
+            # Either way a new one is posted, and nothing is taken out.
+            print(f"note: could not update recommendation comment {newest.id} in place "
+                  f"({_reason(e)}); posting a new one")
+            _create_comment(owner, name, pr_number, path, body, me)
+            return
+        print(f"updated recommendation comment {newest.id} in place")
+        for old in earlier[:-1]:
+            if old.login == newest.login:
+                _take_out(owner, name, old.id)
+            else:
+                # Only the account whose comment was just edited is known to be ours.
+                print(f"note: left recommendation comment {old.id} by @{old.login} alone")
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
+
+
+def _create_comment(
+    owner: str, name: str, pr_number: int, path: str, body: str, me: str | None, attempts: int = 3,
+) -> int:
+    """POST the comment from the file at `path`; its id.
+
+    A POST is not repeated blind: GitHub may have created the comment and only
+    the answer got lost, and a second one would leave two. So when a POST
+    fails, the comments are listed again, and one of ours with exactly this
+    body is taken as the comment of this run.
+    """
+    endpoint = f"repos/{owner}/{name}/issues/{pr_number}/comments"
+    out = None
+    for attempt in range(attempts):
+        try:
+            out = gh_json(["api", "-X", "POST", endpoint, "-F", f"body=@{path}"], retries=1)
+            break
+        except GhError as e:
+            if attempt == attempts - 1 or not is_transient(e):
+                raise
+            time.sleep(2 * (attempt + 1))
+            landed = [c.id for c in _existing_comments(owner, name, pr_number, me) if c.body == body]
+            if landed:
+                print(f"posted recommendation comment {landed[-1]} (the answer to the request was lost)")
+                return landed[-1]
+    print(f"posted recommendation comment {out['id']}")
+    return int(out["id"])
 
 
 def _take_out(owner: str, name: str, comment_id: int) -> None:
@@ -386,8 +464,13 @@ def _render(
     named = [m for m in modules if m != UNASSIGNED]
     lines = [MARKER, "", _modules_line(named), ""]
     if read_from:
-        lines += [f"> ℹ️ Based on `{read_from[0]}`, not on `{read_from[1]}`, the branch this PR targets. "
-                  f"The modules and the reviewers are those of `{read_from[0]}`.", ""]
+        # What is on disk is the tree the modules are found in and the history
+        # the reviewers are read from. The merged PRs the review records come
+        # from, and the reviews waiting everywhere, are read through the API
+        # and belong to the repository, whatever branch they went into.
+        lines += [f"> ℹ️ Based on `{read_from[0]}`, not on `{read_from[1]}`, the branch this PR targets: "
+                  f"the modules and the commit history are those of `{read_from[0]}`. "
+                  "The review records are those of the whole repository.", ""]
     if cfg.is_low_confidence(cands[0].evidence_count):
         # `(root)` is not counted as evidence, so for a PR outside every module
         # the count is 0 by construction: say what is actually the matter.
