@@ -108,8 +108,8 @@ def test_submitted_reviewers_counts_a_review_once_given_however_it_ended(monkeyp
     was told of it, and asking them is asking twice. One still being written
     does not: nothing was said yet. A review of an account that is gone is
     nobody's. Logins come back lowercase, as they are compared everywhere. The
-    list is read with a query string and no field arguments: with those, gh
-    would not make a GET of it."""
+    list is read page by page, as it is listed — no field arguments, which
+    would keep gh from making a GET of it."""
     rows = [{"login": "Alice", "state": "APPROVED"}, {"login": "BobHu", "state": "DISMISSED"},
             {"login": "carol", "state": "PENDING"}, {"login": None, "state": "COMMENTED"},
             {"state": "CHANGES_REQUESTED"}]
@@ -263,12 +263,15 @@ def test_env_flags_accept_the_usual_spellings(monkeypatch):
 # ---------- what the comment says ----------
 
 def _outcome(enabled=True, dry_run=False, requested=(), already=(), reviewed=(), asked_before=(), capped=(),
-             failed=(), budget=3, record=None):
-    """`record` is what the comment will say was asked in all; `requested` when left out."""
+             failed=(), unconfirmed=(), budget=3, record=None):
+    """`record` is whose places the comment will say are taken, this run done;
+    `requested` and `unconfirmed` when left out."""
     return action.Requests(
         enabled, dry_run, requested=list(requested), already=list(already), reviewed=list(reviewed),
-        asked_before=list(asked_before), capped=list(capped), failed=list(failed), budget=budget,
-        record=list(requested) if record is None else list(record))
+        asked_before=list(asked_before), capped=list(capped), failed=list(failed),
+        unconfirmed=list(unconfirmed), budget=budget,
+        record=(list(requested) + [login for login, _ in unconfirmed]) if record is None else list(record),
+        unresolved=[login for login, _ in unconfirmed])
 
 
 def test_comment_reports_review_requests_as_they_happened():
@@ -286,6 +289,13 @@ def test_comment_reports_review_requests_as_they_happened():
     assert foot(_outcome(failed=[("bob", refused), ("carol", refused)])) == [   # one reason: said once
         f"Could not request a review from @bob and @carol ({refused}); "
         "add @bob and @carol in the Reviewers box."]
+    # asked for, and not known whether it landed: neither claimed as asked nor called a failure
+    assert foot(_outcome(requested=["alice"], unconfirmed=[("bob", "HTTP 502")], capped=["carol"], budget=2)) == [
+        "Reviews requested from @alice. Not asked, as this action asks at most 2 reviewers per pull request: @carol. "
+        "It is not known whether the review request for @bob reached GitHub (HTTP 502); add @bob in the Reviewers box."]
+    assert foot(_outcome(unconfirmed=[("bob", "HTTP 502"), ("carol", "HTTP 502")])) == [
+        "It is not known whether the review request for @bob and @carol reached GitHub (HTTP 502); "
+        "add @bob and @carol in the Reviewers box."]
     # who was passed over, and why — in the order of the table
     assert foot(_outcome(requested=["carol"], reviewed=["alice", "bob"])) == [
         "Reviews requested from @carol. Already reviewed: @alice and @bob."]
@@ -301,28 +311,42 @@ def test_comment_reports_review_requests_as_they_happened():
 
 def test_comment_ends_with_a_record_of_whom_this_action_asked():
     """Its last line is an HTML comment, which GitHub does not show: whom this
-    action asked on the pull request, before this run and on it. The next run
-    reads it there, as no API keeps it: a review request leaves the pull
-    request when the review comes in."""
+    action asked on the pull request, before this run and on it, and for whom
+    that is not known to have landed, set apart after `; unconfirmed:`. The
+    next run reads it there, as no API keeps it: a review request leaves the
+    pull request when the review comes in."""
     body = action._render([_candidate("alice", 9.0)], ["java/a"], CFG,
                           _outcome(requested=["alice"], record=["bob", "alice"]))
     assert body.endswith("</details>\n\n<!-- pr-reviewer-recommender requested: bob,alice -->")
-    assert action._recorded(body) == ("bob", "alice")
+    assert action._recorded(body) == action.Record(requested=("bob", "alice"))
     assert action._render([_candidate("alice", 9.0)], ["java/a"], CFG, _outcome(enabled=False)).endswith(
         "</details>\n\n<!-- pr-reviewer-recommender requested: -->")
+    unconfirmed = _outcome(requested=["bob"], unconfirmed=[("alice", "HTTP 502")])
+    body = action._render([_candidate("alice", 9.0), _candidate("bob", 8.0)], ["java/a"], CFG, unconfirmed)
+    assert body.endswith("</details>\n\n<!-- pr-reviewer-recommender requested: bob; unconfirmed: alice -->")
+    assert action._recorded(body) == action.Record(requested=("bob",), unconfirmed=("alice",))
+    only = action._render([_candidate("alice", 9.0)], ["java/a"], CFG, _outcome(unconfirmed=[("alice", "x")]))
+    assert only.endswith("<!-- pr-reviewer-recommender requested:; unconfirmed: alice -->")
+    assert action._recorded(only) == action.Record(unconfirmed=("alice",))
 
 
 def test_the_record_is_read_from_the_last_line_and_nowhere_else():
     read = action._recorded
-    head, tail = "<!-- pr-reviewer-recommender requested:", "-->"
-    assert read(f"x\n{head} {tail}") == ()
-    assert read(f"x\n{head} alice,bob-hu_1 {tail}") == ("alice", "bob-hu_1")
-    assert read(f"x\n{head} Alice,BOB {tail}\r\n") == ("alice", "bob")      # as GitHub stores it, or trimmed
+    head, apart, tail = "<!-- pr-reviewer-recommender requested:", "; unconfirmed:", "-->"
+    assert read(f"x\n{head} {tail}") == action.Record()
+    assert read(f"x\n{head} alice,bob-hu_1 {tail}") == action.Record(requested=("alice", "bob-hu_1"))
+    assert read(f"x\n{head} Alice,BOB {tail}\r\n") == action.Record(requested=("alice", "bob"))   # as stored, or trimmed
+    assert read(f"{head} alice{apart} Bob {tail}") == action.Record(requested=("alice",), unconfirmed=("bob",))
+    assert read(f"{head}{apart} bob {tail}") == action.Record(unconfirmed=("bob",))
     for not_a_record in (f"x\n{head} alice {tail}\nsaid by hand after it",   # no longer the last line
                          f"{head} alice,bob, {tail}",                       # not a list of logins
                          f"{head} alice bob {tail}",
                          f"{head} alice {tail} and more",
                          f"{head} @alice {tail}",
+                         f"{head} alice {apart} {tail}",                     # said to be apart, and nobody is
+                         f"{head} alice {apart} bob, {tail}",
+                         f"{head} alice {apart} bob {apart} carol {tail}",
+                         f"{head} alice ; unconfirmed: bob {tail}",         # the word apart is not theirs
                          "<!-- some other workflow's line -->",
                          "<!-- pr-reviewer-recommender requested: alice --x>",
                          "", None):

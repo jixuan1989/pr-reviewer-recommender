@@ -23,11 +23,15 @@ are then those of the branch on disk.
 
 The pull request is read as it is when the action runs, not as it was when the
 run started: one whose job waited behind another finds it closed, and leaves
-it alone. It is read a second time right before the first write, as reading
-the files and scoring them takes a while: closed or a draft again by then, it
-is left alone; with a new head, the files of that head are read instead.
-Should it change under four readings in a row, nothing is written and the run
-fails: no run is sure to come for the last change.
+it alone. It is read again after each reading of its files — and after it is
+known who has submitted a review on it — right before the first write, as all
+that takes a while: closed or a draft again by then, it is left alone; with a
+new head, or against another branch, the files of that head are read instead.
+The same when nothing came of a reading: a pull request with no changed files,
+or with nobody to recommend, is left alone only once it is known to be open
+still. Its files are read at most five times over: should it change under each
+of the five readings, nothing is written and the run fails: no run is sure to
+come for the last change.
 
 Modes:
   dry-run                  print the comment and who would be requested
@@ -39,7 +43,11 @@ reports what actually happened; it never claims a request that failed. Each
 reviewer is asked once per pull request, and no more than `top-n` are asked
 in all: who is on the list of the pull request already, who has reviewed it,
 and who this action asked before are passed over. Whom it asked before is
-read from the action's own comment (RECORD).
+read from the action's own comment (RECORD). A request that is not known to
+have landed is not claimed either, but holds a place all the same, on the
+RECORD as unconfirmed: it may have reached the person. A later run finds them
+on the list of requested reviewers or among the reviewers — then it did, and
+the place stays theirs — or finds neither, and nothing is held for them.
 
 The comment is the action's own or it is not touched. With GITHUB_TOKEN every
 workflow of a repository writes as the same account, and that account may
@@ -54,7 +62,10 @@ new comment, and a POST whose answer was lost is looked for before it is
 repeated. A review request is not repeated blind either: after a failure that
 leaves it open whether it landed, the list of requested reviewers is read
 first; should that list not be readable, the run fails before anything is
-claimed.
+claimed. When a run fails after it asked for reviewers, the log names them and
+those whose request it could not confirm, and says whether the comment that
+keeps the record is known not to be up: where it is not up, the next run has
+only the pull request's list of requested reviewers to go by.
 """
 from __future__ import annotations
 
@@ -101,9 +112,16 @@ READS = 5           # how often the files of a pull request are read at most: it
 # comment of this action from any other, and it keeps what no API keeps: whom
 # the action requested on the pull request. A review request leaves the pull
 # request when the review is submitted, and the request would be made again.
+# A request that could not be confirmed is set apart after `; unconfirmed:`:
+# it holds a place, and is not claimed as made. A later run that finds the
+# person on the pull request's list of requested reviewers, or among its
+# reviewers, counts them as asked; one that finds neither holds nothing for them.
 RECORD_HEAD = "<!-- pr-reviewer-recommender requested:"
+RECORD_UNCONFIRMED = "; unconfirmed:"
 RECORD_TAIL = " -->"
-RECORD_LINE = re.compile(re.escape(RECORD_HEAD) + r"(?: [A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*)?" + re.escape(RECORD_TAIL))
+_LOGINS = r" [A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*"
+RECORD_LINE = re.compile(re.escape(RECORD_HEAD) + f"(?:{_LOGINS})?"
+                        + f"(?:{re.escape(RECORD_UNCONFIRMED)}{_LOGINS})?" + re.escape(RECORD_TAIL))
 
 
 @dataclass
@@ -111,14 +129,16 @@ class Requests:
     """What was (or, in dry-run, would be) done about review requests."""
     enabled: bool
     dry_run: bool
-    requested: list[str] = field(default_factory=list)     # asked on this run
+    requested: list[str] = field(default_factory=list)     # asked on this run, and GitHub said so
     already: list[str] = field(default_factory=list)       # were on the PR already
     reviewed: list[str] = field(default_factory=list)      # reviewed this PR already
     asked_before: list[str] = field(default_factory=list)  # among the top of this run, and asked on an earlier run
-    capped: list[str] = field(default_factory=list)        # left out: top-n were asked in all
-    failed: list[tuple[str, str]] = field(default_factory=list)   # (login, reason)
+    capped: list[str] = field(default_factory=list)        # left out: top-n places are taken in all
+    failed: list[tuple[str, str]] = field(default_factory=list)   # (login, reason): the API refused
+    unconfirmed: list[tuple[str, str]] = field(default_factory=list)   # (login, reason): not known whether it landed
     budget: int = 0        # how many reviewers this action asks on the pull request in all
-    record: list[str] = field(default_factory=list)        # whom this action asked on it in all, this run done
+    record: list[str] = field(default_factory=list)        # whose places these are, this run done
+    unresolved: list[str] = field(default_factory=list)    # those of `record` whose request is not known to have landed
 
 
 def main() -> int:
@@ -201,29 +221,42 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
     # asked on it before. Read before anything is written — should the comments
     # not be readable, nothing is.
     earlier = _our_comments(owner, name, pr_number)
-    asked_before: list[str] = []
+    asked_before: list[str] = []       # whom an earlier run asked for, as far as GitHub said so
+    unresolved: list[str] = []         # whom an earlier run asked for, and could not confirm
     for c in earlier:
-        asked_before += [login for login in c.requested if login not in asked_before]
+        asked_before += [login for login in c.record.requested if login not in asked_before]
+        unresolved += [login for login in c.record.unconfirmed if login not in unresolved]
+    # Asked for again on a run later than the one that could not confirm it: asked.
+    unresolved = [login for login in unresolved if login not in asked_before]
 
     for attempt in range(READS):
         files = pr_files(owner, name, pr_number)
-        if not files:
-            print(f"PR #{pr_number}: no changed files, nothing to recommend")
-            return 0
-        modules = cfg.touched_modules(mmap.of(f) for f in files)
-        print(f"PR #{pr_number} by @{author or '?'}: {len(files)} files -> {', '.join(modules)}")
-        if pr["changedFiles"] > len(files):
-            print(f"note: GitHub lists {pr['changedFiles']} changed files; the API returned {len(files)}")
+        modules = cfg.touched_modules(mmap.of(f) for f in files) if files else []
+        if files:
+            print(f"PR #{pr_number} by @{author or '?'}: {len(files)} files -> {', '.join(modules)}")
+            if pr["changedFiles"] > len(files):
+                print(f"note: GitHub lists {pr['changedFiles']} changed files; the API returned {len(files)}")
         cands = recommend(modules, history, rsig, cfg, ref, pr_author=author or None,
-                          dep_adj=dep_adj, pending=pending)
-        if not cands:
-            print("no candidate survived filtering; nothing to post")
-            return 0
-        top = cands[: cfg.effective_top_n()]
+                          dep_adj=dep_adj, pending=pending) if files else []
+        # Who has submitted a review is read here — after the files were read
+        # and scored, and before the pull request is read again — and once more
+        # with the next reading, should there be one. Read before the files, a
+        # review submitted while they were read was missed: GitHub takes a
+        # reviewer off the list of requested reviewers when they submit one, so
+        # that list no longer says they were asked, and they would be asked once
+        # more. Read after the pull request was read again, it could be closed,
+        # or get another head, while the reviews were being listed. Not read
+        # when nobody is to be asked, unless an earlier run left a request of
+        # this action's unconfirmed: whether that landed is read off the
+        # reviews as well.
+        reviewed = submitted_reviewers(owner, name, pr_number) if cands and (request or unresolved) else set()
         # The pull request as it is now, after its files were read and scored.
         # The head is what was scored: a push in the meantime means reviewers
         # would be asked for files that are no longer the pull request's, and a
         # notification cannot be taken back. The run of the new head recommends.
+        # It is read again when the reading came to nothing as well: the pull
+        # request may have been closed in the meantime, and the new head may
+        # have files that recommend somebody.
         now = _pr_info(owner, name, pr_number)
         if why := _why_not(now, owner, name, pr_number):
             print(why)
@@ -236,7 +269,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
             # Not passed over with a green run: no run is sure to come for the
             # last change. The pull_request_target example does not run on a
             # push, and neither example runs when the base branch is changed.
-            print(f"error: PR #{pr_number}: its head or its base changed {READS - 1} times while it was being "
+            print(f"error: PR #{pr_number}: its head or its base changed {READS} times while it was being "
                   "read; nothing was written, and no run is sure to come for the last change", file=sys.stderr)
             return 1
         if pushed:
@@ -247,6 +280,14 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
                   "while it was being read: reading it again")
         pr = now
 
+    if not files:
+        print(f"PR #{pr_number}: no changed files, nothing to recommend")
+        return 0
+    if not cands:
+        print("no candidate survived filtering; nothing to post")
+        return 0
+    top = cands[: cfg.effective_top_n()]
+
     # The branch whose commit is on disk, and the one the PR targets. They differ
     # for a PR against another branch under `workflow_run`, where the default
     # branch is the only one the workflow may check out: the modules are then
@@ -256,13 +297,8 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
     if other:
         print(f"note: the pull request targets {other} and {read} is what is on disk: "
               "the modules and the history are those of the latter")
-    # Who has submitted a review is read here, after the files and before the
-    # first write: a review submitted while the files were read takes its
-    # author off the list of requested reviewers, and that list no longer says
-    # they were asked. By the list alone they would be asked once more.
-    reviewed = submitted_reviewers(owner, name, pr_number)
-    outcome = _request_reviewers(owner, name, pr_number, top, now, reviewed, asked_before, request, dry_run,
-                                 budget=cfg.effective_top_n())
+    outcome = _request_reviewers(owner, name, pr_number, top, now, reviewed, asked_before, unresolved, request,
+                                 dry_run, budget=cfg.effective_top_n())
     body = _render(top, modules, cfg, outcome, ident, read_from=(read, other) if other else None)
     print(f"--- comment ---\n{body}\n---------------")
     if dry_run:
@@ -270,20 +306,35 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         return 0
     try:
         _post_comment(owner, name, pr_number, body, earlier)
-    except GhError:
-        _name_the_asked(outcome)
+    except GhError as e:
+        # A comment known not to be up puts nobody on the record; one that may
+        # be up may have.
+        _name_the_asked(outcome, _ON_NO_RECORD if isinstance(e, _Unposted) else _MAYBE_ON_RECORD)
         raise
     return 0
 
 
-def _name_the_asked(outcome: Requests) -> None:
-    """For a run that fails after it asked for reviewers: the log names them.
-    The record of whom this action asked is the last line of its comment, and
-    a run that leaves no comment leaves them on none."""
+# How a run that ends without its comment leaves those it asked — or may have
+# asked — on the record, which is the last line of that comment.
+_ON_NO_RECORD = "they are on no record"
+_MAYBE_ON_RECORD = ("whether the comment that keeps the record was posted is not known: where it was "
+                    "not, they are on no record")
+
+
+def _name_the_asked(outcome: Requests, record: str) -> None:
+    """For a run that fails after it asked for reviewers: the log names them,
+    and names those whose request it could not confirm, and says what became of
+    the record of whom this action asked — `record` is one of the two sentences
+    above it."""
+    at = lambda logins: _join("@" + login for login in logins)  # noqa: E731
     if outcome.requested:
         print("note: reviews were requested on this run from "
-              f"{_join('@' + login for login in outcome.requested)}; they are on no record, and the next "
+              f"{at(outcome.requested)}; {record}, and the next "
               "run finds them on the pull request's list of requested reviewers", file=sys.stderr)
+    for logins, reason in _by_reason(outcome.unconfirmed):
+        print(f"note: it is not known whether the review request for {at(logins)} reached GitHub ({reason}); "
+              f"{record}, and the next run goes by the pull request's list of requested reviewers for them",
+              file=sys.stderr)
 
 
 # ---------- inputs ----------
@@ -377,7 +428,7 @@ def _why_not(pr: dict, owner: str, name: str, pr_number: int) -> str:
 
 def _request_reviewers(
     owner: str, name: str, pr_number: int, top: list[Candidate], pr: dict,
-    reviewed: set[str], asked_before: list[str], enabled: bool, dry_run: bool, budget: int,
+    reviewed: set[str], asked_before: list[str], unresolved: list[str], enabled: bool, dry_run: bool, budget: int,
 ) -> Requests:
     """Ask each of `top` in turn, passing over whoever:
 
@@ -386,14 +437,33 @@ def _request_reviewers(
       they do, so the list alone would have them asked again on the next push;
     * this action asked on an earlier run, even if the request has since been
       removed;
-    * would take the number this action asked on the pull request past
+    * would take the places this action holds on the pull request past
       `budget`: one notification each, and so many in all.
 
     `pr` is the pull request as read last, so that the list is the current one.
-    Who was asked is kept in one place, `record`: those asked before and those
-    asked now count alike towards `budget`.
+    Who holds a place is kept in one place, `record`: those asked before and
+    those asked now count alike towards `budget`.
+
+    `unresolved` are those an earlier run asked for and could not confirm.
+    What became of the request is read off the pull request, on a run that
+    asks nobody as on one that asks. Still on the list, or among the
+    reviewers: it landed, and the place stays theirs. Neither: nothing came of
+    it that is to be seen, the place is free again, and they are asked for like
+    any other candidate — the request may have landed and been taken off since
+    without a review; nothing tells.
+
+    A request this run cannot confirm holds a place as well (`unconfirmed`),
+    though it is not claimed as made: GitHub may have made it and only the
+    answer gone astray, and one more asked in that place would be past
+    `budget`. A refusal is an answer: it holds none.
     """
     out = Requests(enabled=enabled, dry_run=dry_run, budget=budget, record=list(asked_before))
+    for login in unresolved:
+        if login in pr["reviewers"] or login in reviewed:
+            out.record.append(login)   # it landed after all
+        else:
+            print(f"note: an earlier run could not confirm a review request for @{login}; they are neither on the "
+                  "pull request's list of requested reviewers nor among its reviewers, so nothing is held for them")
     if not enabled:
         return out
     for c in top:
@@ -417,20 +487,35 @@ def _request_reviewers(
                 # comment that called it a failure would be wrong when it
                 # landed, and one that listed it as asked would be wrong the
                 # other way. So the run fails, before anything is claimed.
-                _name_the_asked(out)
+                _name_the_asked(out, _ON_NO_RECORD)
                 raise GhError(["api", f"repos/{owner}/{name}/pulls/{pr_number}/requested_reviewers"],
                               f"review request for @{login}: {e}") from None
             except GhError as e:
-                out.failed.append((login, _reason(e)))
+                if is_transient(e):
+                    # Not known whether it landed: not claimed, and it holds a place.
+                    out.unconfirmed.append((login, _reason(e)))
+                    out.record.append(login)
+                else:
+                    out.failed.append((login, _reason(e)))
                 continue
             out.requested.append(login)
-            out.record.append(login)   # asked, as far as is known: a failure is not one
+            out.record.append(login)
+    out.unresolved = [login for login, _ in out.unconfirmed]
     return out
 
 
 class _Unsure(RuntimeError):
     """Whether a review request landed is not known: the answer did not
     arrive, and the list of requested reviewers could not be read to tell."""
+
+
+class _Unposted(GhError):
+    """The API refused the comment of this run, so it is known not to be up.
+    Kept apart from a failure that leaves it open whether it is up — for what
+    the log then says of the record, which only the comment keeps."""
+
+    def __init__(self, args: list[str], refused: GhError) -> None:
+        super().__init__(args, refused.stderr, refused.status)
 
 
 def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3) -> None:
@@ -446,11 +531,13 @@ def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3) -
     told once more. So after every failure that leaves it open whether it
     landed — the answer never arrived, or GitHub said "later", on the last
     attempt as well — the list of requested reviewers is read: on it, the
-    request is taken as made; not on it, it is sent again. A refusal is an
-    answer: it is not looked into and not repeated. One thing the list cannot
-    tell: somebody who has reviewed in the meantime is off it, and is asked
-    again. Can the list not be read at such a moment, `_Unsure` is raised and
-    nothing further is written in this run.
+    request is taken as made; not on it, it is sent again, and after the last
+    attempt the error is raised all the same. The caller then keeps the place
+    it would have taken, as one it could not confirm. A refusal is an answer:
+    it is not looked into and not repeated. One thing the list cannot tell:
+    somebody who has reviewed in the meantime is off it, and is asked again.
+    Can the list not be read at such a moment, `_Unsure` is raised and nothing
+    further is written in this run.
     """
     endpoint = f"repos/{owner}/{name}/pulls/{pr_number}/requested_reviewers"
     for attempt in range(attempts):
@@ -466,7 +553,8 @@ def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3) -
                 raise _Unsure("it is not known whether the request landed, and the list of requested "
                               f"reviewers could not be read to tell ({_reason(listing)})") from None
             if listed:
-                print(f"note: the answer to the review request for @{login} was lost; "
+                # True of an answer that never came and of one that said "later".
+                print(f"note: the answer to the review request for @{login} did not confirm it; "
                       "GitHub lists them as requested")
                 return
             if attempt == attempts - 1:
@@ -521,26 +609,46 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
 
 
 @dataclass(frozen=True)
+class Record:
+    """What the comment says of whom this action asked on the pull request,
+    logins lowercase."""
+    requested: tuple[str, ...] = ()     # asked, as far as GitHub said so
+    unconfirmed: tuple[str, ...] = ()   # asked for, and not known whether it landed
+
+
+@dataclass(frozen=True)
 class Comment:
     """A comment of this action on the pull request."""
     id: int
     body: str
-    requested: tuple[str, ...]   # whom the action had asked for when it wrote it
+    record: Record   # whom the action had asked for when it wrote it
 
 
-def _recorded(body: str) -> tuple[str, ...] | None:
-    """The logins in the record at the end of a comment, lowercase. None for a
-    comment that has no such record: it is not known to be this action's."""
+def _recorded(body: str) -> Record | None:
+    """The record at the end of a comment. None for a comment that has no such
+    record: it is not known to be this action's."""
     last = (body or "").rstrip("\r\n").rsplit("\n", 1)[-1].rstrip("\r")
     if not RECORD_LINE.fullmatch(last):
         return None
-    listed = last[len(RECORD_HEAD): -len(RECORD_TAIL)].strip()
+    asked, _, unconfirmed = last[len(RECORD_HEAD): -len(RECORD_TAIL)].partition(RECORD_UNCONFIRMED)
+    return Record(_logins(asked), _logins(unconfirmed))
+
+
+def _logins(listed: str) -> tuple[str, ...]:
+    """The logins in one part of the record, lowercase."""
+    listed = listed.strip()
     return tuple(listed.lower().split(",")) if listed else ()
 
 
-def _record_line(logins) -> str:
-    listed = ",".join(logins)
-    return RECORD_HEAD + (f" {listed}" if listed else "") + RECORD_TAIL
+def _record_line(requested, unconfirmed=()) -> str:
+    """The last line of the comment: whom this action asked, and — set apart
+    after `; unconfirmed:` — for whom that is not known to have landed."""
+    line = RECORD_HEAD
+    if listed := ",".join(requested):
+        line += f" {listed}"
+    if listed := ",".join(unconfirmed):
+        line += f"{RECORD_UNCONFIRMED} {listed}"
+    return line + RECORD_TAIL
 
 
 def _our_comments(owner: str, name: str, pr_number: int) -> list[Comment]:
@@ -592,32 +700,40 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
     force-pushes do not pile up comments). `earlier` are the comments of this
     action on the pull request as listed before anything was written, oldest
     first. Should there be more than one — two runs that overlapped can each
-    have posted one — the newest is edited and the others are taken out. No
-    other comment is edited or deleted."""
+    have posted one — the newest is edited and the others are taken out. One
+    that is gone since they were listed is passed over for the next, and a new
+    comment is posted only when none of them is left. No other comment is
+    edited or deleted."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as f:
         f.write(body)
         path = f.name
     try:
-        if not earlier:
-            _create_comment(owner, name, pr_number, path, body)
+        for i in range(len(earlier) - 1, -1, -1):
+            mine = earlier[i]
+            edit = ["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{mine.id}",
+                    "-F", f"body=@{path}"]
+            try:
+                # Repeated by gh_api when the answer is lost, which changes nothing:
+                # an edit sets the text.
+                gh_api(edit)
+            except GhError as e:
+                if e.status == 404:
+                    print(f"note: recommendation comment {mine.id} is gone since it was listed")
+                    continue
+                if is_transient(e):
+                    # Whether the edit landed is not known. A new comment, or an
+                    # edit of one of the others, would make it two if it did; the
+                    # next run edits this one instead.
+                    raise
+                # Refused: this run has no comment up.
+                raise _Unposted(edit, e) from None
+            print(f"updated recommendation comment {mine.id} in place")
+            for old in earlier[:i]:
+                _take_out(owner, name, old.id)
             return
-        newest = earlier[-1]
-        try:
-            # Repeated by gh_api when the answer is lost, which changes nothing:
-            # an edit sets the text.
-            gh_api(["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{newest.id}",
-                    "-F", f"body=@{path}"])
-        except GhError as e:
-            if e.status != 404:
-                # Whether the edit landed is not known. A new comment would
-                # make it two if it did; the next run edits this one instead.
-                raise
-            print(f"note: recommendation comment {newest.id} is gone since it was listed; posting a new one")
-            _create_comment(owner, name, pr_number, path, body)
-            return
-        print(f"updated recommendation comment {newest.id} in place")
-        for old in earlier[:-1]:
-            _take_out(owner, name, old.id)
+        if earlier:
+            print("note: no comment of this action is left on the pull request; posting a new one")
+        _create_comment(owner, name, pr_number, path, body)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
@@ -632,17 +748,18 @@ def _create_comment(owner: str, name: str, pr_number: int, path: str, body: str,
     or GitHub said "later", on the last attempt as well — the comments are
     listed again, and one of this action's with exactly this body is taken as
     the comment of this run. A refusal is an answer: it is not looked into and
-    not repeated.
+    not repeated, and it raises `_Unposted`.
     """
     endpoint = f"repos/{owner}/{name}/issues/{pr_number}/comments"
+    post = ["api", "-X", "POST", endpoint, "-F", f"body=@{path}"]
     out = None
     for attempt in range(attempts):
         try:
-            out = gh_json(["api", "-X", "POST", endpoint, "-F", f"body=@{path}"], retries=1)
+            out = gh_json(post, retries=1)
             break
         except GhError as e:
             if not is_transient(e):
-                raise
+                raise _Unposted(post, e) from None
             try:
                 landed = [c.id for c in _our_comments(owner, name, pr_number) if c.body == body]
             except GhError as listing:
@@ -651,7 +768,7 @@ def _create_comment(owner: str, name: str, pr_number: int, path: str, body: str,
                       f"({_reason(listing)})", file=sys.stderr)
                 raise e from None
             if landed:
-                print(f"posted recommendation comment {landed[-1]} (the answer to the request was lost)")
+                print(f"posted recommendation comment {landed[-1]} (the answer to the request did not confirm it)")
                 return landed[-1]
             if attempt == attempts - 1:
                 raise
@@ -719,9 +836,10 @@ def _render(
         "on both sides of a dependency between a touched module and its neighbours. "
         "People with several reviews waiting rank lower.",
         "</details>",
-        # Not shown by GitHub: what tells the next run whom this action asked.
+        # Not shown by GitHub: what tells the next run whom this action asked,
+        # and for whom that is not known to have landed.
         "",
-        _record_line(outcome.record),
+        _record_line([login for login in outcome.record if login not in outcome.unresolved], outcome.unresolved),
     ]
     return "\n".join(lines)
 
@@ -778,14 +896,21 @@ def _footer(outcome: Requests, show) -> list[str]:
     if outcome.capped:
         parts.append(f"Not asked, as this action asks at most {outcome.budget} reviewers per pull request: "
                      f"{at(outcome.capped)}.")
-    if outcome.failed:   # a dry run makes no requests, so none can fail in it
-        by_reason: dict[str, list[str]] = {}   # one sentence per distinct reason
-        for login, reason in outcome.failed:
-            by_reason.setdefault(reason, []).append(login)
-        for reason, logins in by_reason.items():
-            parts.append(f"Could not request a review from {at(logins)} ({reason}); "
-                         f"add {at(logins)} in the Reviewers box.")
+    for logins, reason in _by_reason(outcome.failed):   # a dry run makes no requests, so none can fail in it
+        parts.append(f"Could not request a review from {at(logins)} ({reason}); add {at(logins)} in the Reviewers box.")
+    for logins, reason in _by_reason(outcome.unconfirmed):
+        parts.append(f"It is not known whether the review request for {at(logins)} reached GitHub ({reason}); "
+                     f"add {at(logins)} in the Reviewers box.")
     return [" ".join(parts)] if parts else []
+
+
+def _by_reason(entries: list[tuple[str, str]]) -> list[tuple[list[str], str]]:
+    """(logins, reason) of `entries` for each distinct reason, one sentence
+    each, in the order the reasons are first met."""
+    by_reason: dict[str, list[str]] = {}
+    for login, reason in entries:
+        by_reason.setdefault(reason, []).append(login)
+    return [(logins, reason) for reason, logins in by_reason.items()]
 
 
 if __name__ == "__main__":

@@ -66,6 +66,8 @@ class FakeGitHub:
         # Called before each read of the files of the pull request: a test changes the pull
         # request here, as one changes while the action is at work.
         self.on_files = None
+        # Called before each page of the reviews of the pull request is read, for the same purpose.
+        self.on_reviews = None
         # failure scripts
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
@@ -190,6 +192,8 @@ class FakeGitHub:
         return 200, chunk, link
 
     def _reviews(self, m, parsed, query, body):
+        if self.on_reviews:
+            self.on_reviews()
         chunk, link = self._page(self.reviews, parsed, query)
         return 200, chunk, link
 

@@ -74,24 +74,29 @@ jobs:
           # Says which pull request started the run, from what the search listed.
           # A candidate has the head commit of the run on the branch the run was
           # on, in the repository the run's head is in — the same commit on
-          # another branch, or in another repository, is another pull request's.
-          # Of the candidates, the open ones and the ones closed since the run
-          # was created may have started it; one closed before it was created
-          # was not open to. One open and none closed since: that is the one.
-          # More than one: nothing tells which. None open but one closed since:
-          # that one, closed or merged in the meantime.
+          # another branch, or in another repository, is another pull request's
+          # — and was open when the run was created: one opened after it, to
+          # the second, did not exist to start it. Of the candidates, the open
+          # ones and the ones closed since the run was created may have started
+          # it; one closed before it was created was not open to. One open and
+          # none closed since: that is the one. More than one: nothing tells
+          # which. None open but one closed since: that one, closed or merged
+          # in the meantime.
           classify() {
-            local number state oid ref owner name closed listed=0
+            local number state oid ref owner name closed opened listed=0
             local open=() since=() all=()
-            while IFS=$sep read -r number state oid ref owner name closed; do
+            while IFS=$sep read -r number state oid ref owner name closed opened; do
               [ -n "$number" ] || continue
               if [[ ! "$number" =~ ^[1-9][0-9]*$ || ! "$state" =~ ^(OPEN|CLOSED|MERGED)$ ]] \
                 || [[ ! "$oid" =~ ^[0-9a-f]{40}$ ]] \
+                || [[ ! "$opened" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
                 || [[ "$state" != OPEN && ! "$closed" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
-                echo "::error::a line of the search's answer is not as expected: $number $state $oid $closed"
+                echo "::error::a line of the search's answer is not as expected: $number $state $oid $closed $opened"
                 return 1
               fi
               listed=$((listed + 1))
+              # Opened after the run was created: not the one that started it.
+              [[ "$(stamp "$opened")" > "$(stamp "$created")" ]] && continue
               [ "$oid" = "$HEAD_SHA" ] && [ "$ref" = "$branch" ] \
                 && [ "$(lower "$owner")/$(lower "$name")" = "$(lower "$head_repo")" ] || continue
               if [ "$state" = OPEN ]; then
@@ -119,8 +124,8 @@ jobs:
           for attempt in 1 2 3; do
             [ "$attempt" = 1 ] || sleep 10
             rows=$(gh pr list -R "$REPO" --state all --search "$HEAD_SHA" --limit 1000 \
-              --json number,state,headRefOid,headRefName,headRepositoryOwner,headRepository,closedAt \
-              --jq '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // ""), (.headRepository.name // ""), (.closedAt // "")] | map(tostring) | join("\u001f")') \
+              --json number,state,headRefOid,headRefName,headRepositoryOwner,headRepository,closedAt,createdAt \
+              --jq '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // ""), (.headRepository.name // ""), (.closedAt // ""), (.createdAt // "")] | map(tostring) | join("\u001f")') \
               || { echo "::error::the search for the pull request failed"; exit 1; }
             classify
             case "$found" in none:*) ;; *) break ;; esac
@@ -134,7 +139,7 @@ jobs:
             # has moved on, and the push starts a run of its own. The search
             # index can also take a moment to list a pull request that was just
             # opened, which is why it was asked three times.
-            none:*) echo "no open pull request has the head commit of the run on the branch the run was on, among the ${found#none:} the search listed: nothing to recommend" ;;
+            none:*) echo "no open pull request that was open when the run was created has the head commit of the run on the branch the run was on, among the ${found#none:} the search listed: nothing to recommend" ;;
             *) echo "::error::unexpected answer: $found"; exit 1 ;;
           esac
           echo "number=$PR" >> "$GITHUB_OUTPUT"

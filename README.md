@@ -292,24 +292,29 @@ jobs:
           # Says which pull request started the run, from what the search listed.
           # A candidate has the head commit of the run on the branch the run was
           # on, in the repository the run's head is in — the same commit on
-          # another branch, or in another repository, is another pull request's.
-          # Of the candidates, the open ones and the ones closed since the run
-          # was created may have started it; one closed before it was created
-          # was not open to. One open and none closed since: that is the one.
-          # More than one: nothing tells which. None open but one closed since:
-          # that one, closed or merged in the meantime.
+          # another branch, or in another repository, is another pull request's
+          # — and was open when the run was created: one opened after it, to
+          # the second, did not exist to start it. Of the candidates, the open
+          # ones and the ones closed since the run was created may have started
+          # it; one closed before it was created was not open to. One open and
+          # none closed since: that is the one. More than one: nothing tells
+          # which. None open but one closed since: that one, closed or merged
+          # in the meantime.
           classify() {
-            local number state oid ref owner name closed listed=0
+            local number state oid ref owner name closed opened listed=0
             local open=() since=() all=()
-            while IFS=$sep read -r number state oid ref owner name closed; do
+            while IFS=$sep read -r number state oid ref owner name closed opened; do
               [ -n "$number" ] || continue
               if [[ ! "$number" =~ ^[1-9][0-9]*$ || ! "$state" =~ ^(OPEN|CLOSED|MERGED)$ ]] \
                 || [[ ! "$oid" =~ ^[0-9a-f]{40}$ ]] \
+                || [[ ! "$opened" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
                 || [[ "$state" != OPEN && ! "$closed" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
-                echo "::error::a line of the search's answer is not as expected: $number $state $oid $closed"
+                echo "::error::a line of the search's answer is not as expected: $number $state $oid $closed $opened"
                 return 1
               fi
               listed=$((listed + 1))
+              # Opened after the run was created: not the one that started it.
+              [[ "$(stamp "$opened")" > "$(stamp "$created")" ]] && continue
               [ "$oid" = "$HEAD_SHA" ] && [ "$ref" = "$branch" ] \
                 && [ "$(lower "$owner")/$(lower "$name")" = "$(lower "$head_repo")" ] || continue
               if [ "$state" = OPEN ]; then
@@ -337,8 +342,8 @@ jobs:
           for attempt in 1 2 3; do
             [ "$attempt" = 1 ] || sleep 10
             rows=$(gh pr list -R "$REPO" --state all --search "$HEAD_SHA" --limit 1000 \
-              --json number,state,headRefOid,headRefName,headRepositoryOwner,headRepository,closedAt \
-              --jq '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // ""), (.headRepository.name // ""), (.closedAt // "")] | map(tostring) | join("\u001f")') \
+              --json number,state,headRefOid,headRefName,headRepositoryOwner,headRepository,closedAt,createdAt \
+              --jq '.[] | [.number, .state, .headRefOid, .headRefName, (.headRepositoryOwner.login // ""), (.headRepository.name // ""), (.closedAt // ""), (.createdAt // "")] | map(tostring) | join("\u001f")') \
               || { echo "::error::the search for the pull request failed"; exit 1; }
             classify
             case "$found" in none:*) ;; *) break ;; esac
@@ -352,7 +357,7 @@ jobs:
             # has moved on, and the push starts a run of its own. The search
             # index can also take a moment to list a pull request that was just
             # opened, which is why it was asked three times.
-            none:*) echo "no open pull request has the head commit of the run on the branch the run was on, among the ${found#none:} the search listed: nothing to recommend" ;;
+            none:*) echo "no open pull request that was open when the run was created has the head commit of the run on the branch the run was on, among the ${found#none:} the search listed: nothing to recommend" ;;
             *) echo "::error::unexpected answer: $found"; exit 1 ;;
           esac
           echo "number=$PR" >> "$GITHUB_OUTPUT"
@@ -459,8 +464,10 @@ and `workflow-example-workflow-run.yml`. What keeps the second one safe:
 - A PR counts as having started the run when it has the head commit of the run
   on the branch the run was on, in the repository the run's head is in — the
   same commit on another branch, or in another repository, is another PR's —
-  and when it was open at the time: open now, or closed after the run was
-  created. One such PR, and no other open or closed since: that is the one.
+  and when it was open at the time: opened no later than the run was created,
+  and open now or closed after the run was created. A PR opened after the run
+  was created did not exist to start it, whatever its state now. One such PR,
+  and no other open or closed since: that is the one.
   None open but one closed since the run was created: that one, closed or
   merged in the meantime, and nothing is written. More than one — a branch sent
   to two base branches — and nothing tells which of them started the run, so
@@ -522,22 +529,29 @@ What this form does not cover:
   brings one. In the runs described below the PR was there at the first look.
 - The author of a PR can open a second one from the same branch, to another base
   branch, and so keep both from being recommended for as long as both have that
-  head. It costs a recommendation and nothing else. The lookup knows when the
-  run was created and when a PR was closed, not when it was opened: a PR opened
-  on that commit after the run started, and closed since, counts as well, as
-  does one closed in the same second in which the run was created.
+  head. It costs a recommendation and nothing else. Only the author can, or
+  someone who can push to the PR's repository: a PR from another repository is
+  never a candidate. A PR opened after the run was created is left out, so a
+  second one opened on that commit later does not keep the first from being
+  found, whether it is open or closed. Two things are left. A PR opened in the
+  same second in which the run was created is not left out, as the PR that
+  started the run may have been opened in it: only together with a search that
+  leaves that PR out could it be taken for it. And the two times come from two
+  APIs, each to the second: should they disagree, the rule is off by as much. The
+  PR that started the run may be left out, or one opened just after it counted,
+  which is as it was without the rule.
 
 The tests compare the two files with what they should be, line by line, so that
 nothing can be added to them: no permission, no expression read from the event,
 no step. They run the lookup step under `bash -e` with a stand-in for `gh` that
 notes down how it was called and, where jq is installed, answers for the step's
 own jq filters to pick from: a run that says what it was, and runs that do not;
-one PR with that head, two, one closed since the run was created, none, a failed
-query, a line of the answer that is not as expected, and an answer of no known
-shape. They also check that this page shows the files as they are, the vendored
-form of each as its example shows it, and that every `uses:` in them, the
-commented-out vendored form included, names a commit — the checkout of that form
-the one `action.yml` uses.
+one PR with that head, two, one closed since the run was created, one opened
+after it, none, a failed query, a line of the answer that is not as expected,
+and an answer of no known shape. They also check that this page shows the files
+as they are, the vendored form of each as its example shows it, and that every
+`uses:` in them, the commented-out vendored form included, names a commit — the
+checkout of that form the one `action.yml` uses.
 
 ### Inputs
 
@@ -545,7 +559,7 @@ the one `action.yml` uses.
 |---|---|---|
 | `github-token` | — (required) | Token with `pull-requests: write`; the checkout needs `contents: read` as well. `secrets.GITHUB_TOKEN` is enough on `pull_request_target` and on `workflow_run`. |
 | `pull-request-number` | — | Number of the pull request. Taken from the event when left out, as on `pull_request_target`. A `workflow_run` event has no `pull_request` field, so that workflow passes the number. It has to be the number on its own: 1 to 12 digits and no leading zero. Anything but an empty string takes the place of the event's number, and the action stops before it asks the API when that is not a number. |
-| `top-n` | `3` | How many reviewers to recommend and request. At least 2. It also bounds what the action asks on a PR in all, over all of its runs; see "Behaviour" for the one case in which it does not. |
+| `top-n` | `3` | How many reviewers to recommend and request. At least 2. It also bounds what the action asks on a PR in all, over all of its runs; see "Behaviour" for the cases in which it does not. |
 | `window-days` | `365` | How far back the history goes. |
 | `request-reviewers` | `true` | Also request the recommended reviewers. `false` posts the comment only. |
 | `dry-run` | `false` | Print the comment and the requests to the log. Writes nothing. |
@@ -581,13 +595,30 @@ the one `action.yml` uses.
   so a later run may ask others, those who rank into the top `top-n` by then.
 - A review request is not repeated blind either. To ask for a reviewer and get no
   answer, or to be told "later": the action reads the PR's list of requested
-  reviewers, and asks again only when the person is not on it — after the last try
-  as well. Three times over, the comment says who could not be requested. Should
-  that list not be readable at such a moment, the job fails before the comment is
-  posted: the comment would have to call the request made or not made without
-  knowing which it was. A run that fails this way has posted no comment, so the
-  requests it made before that moment are on no record; the log names them, and
-  the next run finds those people on the PR's list, or asks.
+  reviewers — after the last try as well. On it, the request counts as made, and
+  the log says that the answer did not confirm it. Not on it, the action asks
+  again, up to three times in all. Not on it the last time either, it is not
+  known whether the request reached GitHub: it may have, with the answer gone
+  astray. The comment then neither claims the request nor calls it a failure. It
+  says so and asks for the person to be added by hand, and the person holds a
+  place towards `top-n`, set apart in the last line of the comment ("What the
+  comment looks like"), so that no one else is asked in it. The next run reads
+  what became of the request: is the person on the PR's list of requested
+  reviewers by then, or among those who have submitted a review, they count as
+  asked from then on. Neither, and the place is theirs no longer: they are asked
+  for like any other candidate, should they still rank high enough. That is done
+  on a run with `request-reviewers: false` as well, or the reminder would be
+  gone once the comment was updated. What this costs: a request that never
+  reached GitHub keeps its place until a next run, and the `pull_request_target`
+  example runs on no push, so there may be none — hence the reminder. A request
+  that lands later than the next run reads the list is not caught, and that run
+  may ask for one reviewer more.
+  Should the list not be readable at such a moment, the job fails before the
+  comment is posted: the comment would have to call the request made or not made
+  without knowing which it was. A run that fails this way has posted no comment,
+  so nothing it asked for is on a record; the log names those it asked for and
+  those whose request it could not confirm, and the next run finds the former on
+  the PR's list, or goes by that list for the latter.
 - Each reviewer is asked once per PR by this action, and at most `top-n`
   reviewers in all. Passed over, and named in the comment: who is on the PR's
   list of reviewers already, whoever put them there; who has submitted a review
@@ -600,11 +631,19 @@ the one `action.yml` uses.
   asked once more. The same goes for a run that asked for reviewers and then
   failed before its comment was up: the next run finds them on the PR's list,
   and they do not count towards `top-n` then, so a PR can come to have more
-  than `top-n` reviewers asked for by this action.
+  than `top-n` reviewers asked for by this action. The other way round, a
+  reviewer whose request could not be confirmed holds a place while the comment
+  is up, landed or not, and may be asked once more when a later run finds
+  nothing left of the request.
 - A comment that cannot be posted fails the job (exit 1) rather than letting a run
   pass that posted nothing. When reviewers were asked for on that run, the log
-  names them: they are on no record until the next run finds them on the PR's
-  list.
+  names them, and those whose request it could not confirm. Of the record it
+  says what it knows: refused by GitHub, the comment is known not to be up, and
+  those asked for are on no record until the next run finds them on the PR's
+  list; an answer gone astray, it is not known whether the comment is up, nor
+  whether there is a record. Should the comment of this action be gone since it
+  was listed, the action edits an earlier one of its own, and posts a new one
+  only when none is left.
 - Bots are recognised by their GitHub account type; the account name is only a
   fallback.
 - Drafts get nothing. The action reads the flag from the PR itself, so it does not
@@ -616,14 +655,19 @@ the one `action.yml` uses.
   more right before its first write, as reading the files and scoring them takes
   a while: closed, or a draft again, by then, nothing is written. With a new head
   by then, the files of that head are read and scored instead, and the same for
-  another base branch. Should the PR have changed under four readings in a row,
-  nothing is written and the job fails (exit 1) instead of passing: no run is
-  sure to come for the last change, so a green run would be the last word on the
-  PR. A push in the moment between the last read and the write is not caught.
-  Who has submitted a review is read before that first write as well, after
-  the files: somebody who reviews while the files are read is off the PR's list
-  of requested reviewers by then, and would be asked for the review they just
-  gave.
+  another base branch. The files are read at most five times. Should the PR have
+  changed under every one of the five readings, nothing is written and the job
+  fails (exit 1) instead of passing: no run is sure to come for the last change,
+  so a green run would be the last word on the PR. A reading that comes to
+  nothing — no files, or nobody to recommend — does not end the run there: the PR
+  is read again in the same way, and a new head is read and scored. A push in the
+  moment between the last read and the write is not caught. Who has submitted a
+  review is read after the files and before that last read of the PR, once more
+  with each further reading: a review submitted while the files were read takes
+  the reviewer off the PR's list of requested reviewers, so going by the list
+  alone would have them asked for the review they just gave, and read before the
+  files, it would be missed. With `request-reviewers: false` it is read only
+  when an earlier run left a request unconfirmed, to tell whether it landed.
 - Under `workflow_run` the action reads the default branch, whatever branch the PR
   targets. When the two differ, the comment says so above the table: "Based on
   `main`, not on `release/2.0`, the branch this PR targets: the modules and the
@@ -641,8 +685,16 @@ the one `action.yml` uses.
   been pushed over finds nothing, and only a run for the new head recommends.
   Both run on `reopened` as well: a PR closed and opened again is recommended for
   as on opening. Neither runs on `edited`, which fires for every change to the
-  title and the description as well: once the PR is made to target another
-  branch, the recommendation follows on the next commit or on a re-run of the job.
+  title and the description as well; so when the PR is made to target another
+  branch, nothing runs for that alone. Under `workflow_run` the next commit
+  brings a recommendation, as on any push; it reads the default branch, as every
+  run of that form does. With the `pull_request_target` example, which runs on
+  no push, the next run is a re-run of the job, and a re-run keeps the event
+  that started it: the action is given the base commit of the branch the PR
+  targeted then. It reads the PR's files as they are by then, which are the ones
+  against the new base, but finds the modules and the commit history in the old
+  branch, and the comment says which branch it read. With `synchronize` added,
+  the next commit brings a run started with the new base.
   Review requests are only ever added, never removed, and the reviews a PR is
   already waiting on do not count towards the workload of the people requested
   on it: a re-run does not demote them and request other people on top of them.
@@ -677,14 +729,19 @@ list (`Already requested: @carol.`), who has reviewed the PR already (`Already
 reviewed: @dan.`), whom this action asked on an earlier run (`Asked before on this
 pull request, and not asked again: @erin.`), who was left out because `top-n`
 reviewers were asked in all (`Not asked, as this action asks at most 3 reviewers
-per pull request: @frank.`), and who could not be (`Could not request a review
-from @grace (…); add @grace in the Reviewers box.`). When the top candidate has
-fewer than five commits and reviews in the touched modules, the table is preceded
-by a "Low confidence" note.
+per pull request: @frank.`), who could not be (`Could not request a review
+from @grace (…); add @grace in the Reviewers box.`), and for whom it is not known
+whether the request reached GitHub (`It is not known whether the review request
+for @henry reached GitHub (…); add @henry in the Reviewers box.`). When the top
+candidate has fewer than five commits and reviews in the touched modules, the
+table is preceded by a "Low confidence" note.
 
 The last line is an HTML comment, which GitHub does not show. It is what tells
 the comment of this action from any other, and it keeps what no API keeps: the
-reviewers this action asked on the PR — here none.
+reviewers this action asked on the PR — here none. A request that could not be
+confirmed is set apart after `; unconfirmed:`, as in
+`<!-- pr-reviewer-recommender requested: alice,bob; unconfirmed: henry -->`: it
+holds a place towards `top-n`, and is not claimed as made ("Behaviour").
 
 ### What has been run on GitHub
 
@@ -793,8 +850,13 @@ commit is in no PR any more, and for two the PR was merged after the run was
 created. It exited 0 each time. Run again on 2026-11-27 with the script as it
 is above, its fields separated by `U+001F`: the same 12 named, the same 12 not.
 The search listed 20 pull requests for them in all, two of them merged;
-none lacked a head repository. That case is covered by the tests. This tries the lookup on real data; it is
-not a run of the workflow.
+none lacked a head repository. That case is covered by the tests. Run a third
+time that day, with the opening time of each PR asked for and compared, as it
+is now: the same 12 named, each open no later than its run was created, and
+the same 12 not named, for the same reasons. None of the 20 was opened after
+its run was created, so that rule changed no answer here; the rule itself is
+covered by the tests. The script exited 0 each time. This tries the lookup on
+real data; it is not a run of the workflow.
 
 **What a write token may do**, in a probe step on the fork (2026-11-26, run
 45840998152; the job failed later, in another step). The job had what the
@@ -813,29 +875,54 @@ nothing more, read the run by its number and searched the PRs by the head
 commit. That is what `find` asks for: it has no `contents: read` and checks
 nothing out.
 
-Not run on GitHub so far: the action as a remote action on `workflow_run` (the
-vendored form has run, with the same `action.yml`; the two differ in where the
-files of the action come from); the action on `workflow_run` with the dry run
-off, in one run, as the dry run and the write check ran apart; a PR from
-another repository on any trigger — GitHub does not let a PR be opened from a
-branch of a repository to its own fork, so it could not be made on the fork; and
-what changed after `af4c357`: `reopened` as a trigger, the lookup step as it
-reads its lines now, the `timeout-minutes` on the `pull_request_target`
-example, and in the action the fifth reading of the files, the count of the
-reviewers asked in one run towards `top-n`, the reading of who has submitted
-a review after the files and before the first write, the failure on a
-comments page that names no next cursor, and the lines the log prints when a
-run ends without its comment.
+Not run on GitHub so far:
+
+- The action as a remote action on `workflow_run`. The vendored form has run,
+  with the same `action.yml`; the two differ in where the files of the action
+  come from.
+- The action on `workflow_run` with the dry run off, in one run: the dry run and
+  the write check ran apart.
+- A PR from another repository, on any trigger. GitHub does not let a PR be
+  opened from a branch of a repository to its own fork, so it could not be made
+  on the fork.
+- What changed after `af4c357`: `reopened` as a trigger; the lookup step as it
+  reads its lines now and as it leaves out PRs opened after the run was created;
+  the `timeout-minutes` on the `pull_request_target` example; and in the action
+  the fifth reading of the files and the reading of the PR after a reading that
+  came to nothing, the count of the reviewers asked in one run towards `top-n`,
+  the reading of who has submitted a review after the files and before the last
+  reading of the PR, the reconciliation of a review request with the PR's list
+  and the place held for one that could not be confirmed, the failure on a
+  comments page that names no next cursor, the edit of an earlier comment when
+  the newest is gone, and the lines the log prints when a run ends without its
+  comment.
+- A re-run of the `pull_request_target` job after the PR was made to target
+  another branch: what the action does with an event whose base branch is no
+  longer the PR's is tested; that a re-run keeps the event it was started with
+  is GitHub's part, read in its documentation and not tried.
+
 Two things have not run on any trigger: a review request that succeeds, as the
-fork has no collaborators; and a PR from another repository on
-`pull_request`, the read-only token case. In one run of the action, no new
-comment has been posted in English: on that fork it would have pinged the
-people it names, so the runs above went through the edit path and the dry
-run. The function that posts has, in the write check, on a comment that names
-nobody. All of it is covered by tests that drive the real `gh` CLI against a
-fake API. Those tests ran on macOS, with its bash 3.2.57, and on no other
-system: on Linux, with the bash 5 of a GitHub-hosted runner, the lookup step
-has run in the runs above and no test has.
+fork has no collaborators; and a PR from another repository on `pull_request`,
+the read-only token case. In one run of the action, no new comment has been
+posted in English: on that fork it would have pinged the people it names, so
+the runs above went through the edit path and the dry run. The function that
+posts has, in the write check, on a comment that names nobody.
+
+How each of that is covered:
+
+- What the action does, a successful review request included: by tests that
+  drive the real `gh` CLI against a fake API.
+- The lookup step: as a script, under `bash -e` with a stand-in for `gh`, and
+  with its two jq filters run by jq where jq is installed. The real `gh`, and
+  what GitHub answers to the search, are not in those tests; the step has been
+  run by hand on real data ("The lookup as it is now, read-only").
+- The triggers, and which file has to be on which branch: only by tests that
+  compare the workflow files with what they should be. That `reopened` fires,
+  and is handled as `opened` is, no run has shown.
+
+The tests ran on macOS, with its bash 3.2.57, and on no other system: on
+Linux, with the bash 5 of a GitHub-hosted runner, the lookup step has run in
+the runs above and no test has.
 
 Needs a GitHub-hosted runner (for the preinstalled `gh`), Python 3.10+ and no
 third-party Python package.
