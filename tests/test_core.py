@@ -278,20 +278,31 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     has no pull request, of the default branch; it leaves no credentials behind;
     the checkout action is pinned to a commit; the pull request number can come
     from an input, for the event that has none; and that input wins over the
-    event. An input that is declared but not passed on would be a knob that
-    silently does nothing."""
+    event. Beyond that every input has to reach the action: one that is declared
+    but not passed on would be a knob that silently does nothing, so each
+    environment variable is compared with the one expression it must hold."""
     text = (Path(__file__).resolve().parents[1] / "action.yml").read_text(encoding="utf-8")
-    checkout = re.search(r"^\s*uses:\s*(\S+)", text, flags=re.M)
+    checkout = re.search(r"^[ \t]*uses:\s*(\S+)", text, flags=re.M)
     assert checkout and re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.group(1))
-    assert re.findall(r"^\s*ref:\s*(.+?)\s*$", text, flags=re.M) == [
+    assert re.findall(r"^[ \t]*ref:\s*(.+?)\s*$", text, flags=re.M) == [
         "${{ github.event.pull_request.base.sha || github.ref }}"
     ]
-    assert re.findall(r"^\s*PR_NUMBER:\s*(.+?)\s*$", text, flags=re.M) == [
-        "${{ inputs.pull-request-number || github.event.pull_request.number }}"
-    ]
-    assert re.search(r"^\s*persist-credentials:\s*false\s*$", text, flags=re.M)
+    assert re.search(r"^[ \t]*persist-credentials:\s*false\s*$", text, flags=re.M)
     declared = text.split("\ninputs:", 1)[1].split("\nruns:", 1)[0]
     names = re.findall(r"^  ([a-z0-9-]+):\s*$", declared, flags=re.M)
-    assert names, "no inputs found: the layout of action.yml changed"
-    for name in names:
-        assert re.search(rf"\binputs\.{name}\b", text), f"input {name!r} is declared but never used"
+    assert names == ["github-token", "pull-request-number", "top-n", "window-days",
+                     "request-reviewers", "dry-run"]
+    step_env = text.split("\n      env:", 1)[1]
+    wired = re.findall(r"^[ \t]*([A-Z_]+):[ \t]*(\$\{\{ .* \}\})[ \t]*$", step_env, flags=re.M)
+    assert dict(wired) == {
+        "GITHUB_TOKEN": "${{ inputs.github-token }}",
+        "PR_NUMBER": "${{ inputs.pull-request-number || github.event.pull_request.number }}",
+        # the branch whose commit is on disk, which the action names in the comment when it is
+        # not the branch the PR targets (a PR against another branch, under workflow_run)
+        "BASE_REF": "${{ github.event.pull_request.base.ref || github.ref_name }}",
+        "TOP_N": "${{ inputs.top-n }}",
+        "WINDOW_DAYS": "${{ inputs.window-days }}",
+        "REQUEST_REVIEWERS": "${{ inputs.request-reviewers }}",
+        "DRY_RUN": "${{ inputs.dry-run }}",
+    }
+    assert text.count("${{ inputs.") == len(names)          # and nowhere else

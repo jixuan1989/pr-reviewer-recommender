@@ -35,6 +35,7 @@ ROUTES = [
     ("GET", r"^/repos/[^/]+/[^/]+/issues/(\d+)/comments$", "comments"),
     ("POST", r"^/repos/[^/]+/[^/]+/issues/(\d+)/comments$", "new_comment"),
     ("PATCH", r"^/repos/[^/]+/[^/]+/issues/comments/(\d+)$", "edit_comment"),
+    ("DELETE", r"^/repos/[^/]+/[^/]+/issues/comments/(\d+)$", "remove_comment"),
     ("POST", r"^/graphql$", "graphql"),
 ]
 
@@ -61,6 +62,7 @@ class FakeGitHub:
         # failure scripts
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
+        self.delete_status = 200
         self.fail_queue: list[tuple[str, int, int]] = []   # (path substring, status, times)
         self.requests: list[tuple[str, str, object]] = []  # (method, path, parsed body | None)
 
@@ -75,16 +77,18 @@ class FakeGitHub:
                 body = json.loads(raw) if raw else None
                 fake.requests.append((self.command, self.path, body))
                 status, payload, link = fake.route(self.command, self.path, body)
-                data = json.dumps(payload).encode("utf-8")
+                data = b"" if status == 204 else json.dumps(payload).encode("utf-8")   # 204 has no body
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                if status != 204:
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
                 if link:
                     self.send_header("Link", link)
                 self.end_headers()
-                self.wfile.write(data)
+                if data:
+                    self.wfile.write(data)
 
-            do_GET = do_POST = do_PATCH = _handle
+            do_GET = do_POST = do_PATCH = do_DELETE = _handle
 
             def log_message(self, *args):  # keep the test output clean
                 pass
@@ -149,6 +153,7 @@ class FakeGitHub:
                                                      "type": self.pull.get("user_type")},
             "created_at": self.pull["created_at"], "draft": self.pull.get("draft", False),
             "changed_files": self.pull["changed_files"],
+            "base": {"ref": self.pull.get("base_ref", "main")},
             "requested_reviewers": [{"login": r} for r in self.pull["requested_reviewers"]],
         }, ""
 
@@ -214,6 +219,12 @@ class FakeGitHub:
             if c["id"] == int(m.group(1)):
                 c["body"] = body["body"]
         return 200, {"id": int(m.group(1))}, ""
+
+    def _remove_comment(self, m, parsed, query, body):
+        if self.delete_status != 200:
+            return self.delete_status, _error(self.delete_status, READ_ONLY), ""
+        self.comments = [c for c in self.comments if c["id"] != int(m.group(1))]
+        return 204, None, ""
 
     def _graphql(self, m, parsed, query, body):
         start = int(body.get("cursor") or 0)

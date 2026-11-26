@@ -2,7 +2,9 @@
 # Usage: for repositories whose owner does not allow pull_request_target (the
 # Apache Software Foundation, from November 2026). Goes with
 # workflow-example-signal.yml; `workflows:` below is the `name:` of that file.
-# See "Repositories that do not allow pull_request_target" in README.md.
+# This file has to be on the default branch only, that one on every branch
+# that receives pull requests. See "Repositories that do not allow
+# pull_request_target" in README.md.
 name: reviewer-recommend
 
 on:
@@ -10,28 +12,31 @@ on:
     workflows: ["reviewer-signal"]
     types: [completed]
 
-# Nothing at the top level: the job below asks for what it needs.
+# Nothing at the top level: each job below asks for what it needs.
 permissions: {}
 
 jobs:
-  recommend:
+  # Finds the pull request and hands its number on. It comes before the job
+  # that can write, so that the runs of one pull request can take turns.
+  find:
     # Only a run of the signal workflow that a pull request started, and that
     # finished normally, gets a recommendation.
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
-      contents: read
-      pull-requests: write
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
     steps:
-      # This workflow always runs from the default branch, with a token that can
-      # write, and the pull request may come from anybody: nothing from the pull
-      # request may be checked out or run here. The event contributes one value,
-      # the head commit, which GitHub sets and a pull request cannot forge. It
-      # reaches the shell through env: and is checked before it is used; the
-      # pull request itself is looked up through the API.
+      # This workflow always runs from the default branch, and the pull request
+      # may come from anybody: nothing from the pull request may be checked out
+      # or run here. The event contributes one value, the head commit, which
+      # GitHub sets and a pull request cannot forge. It reaches the shell
+      # through env: and is checked before it is used; the pull request itself
+      # is looked up through the API.
       - name: Find the pull request
         id: pr
         env:
@@ -41,29 +46,50 @@ jobs:
         run: |
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head sha is not a commit SHA"; exit 1; }
           # Also finds a pull request from a fork. An empty result is normal: the
-          # author pushed again, so the head of the pull request has moved on.
-          # The search index can take a moment to list a pull request that was
-          # just opened, so ask three times before concluding that. A query that
-          # fails fails this step: it must not read as "no pull request".
+          # author pushed again, so the head of the pull request has moved on,
+          # and the push starts a run of its own. The search index can take a
+          # moment to list a pull request that was just opened, so ask three
+          # times before concluding that. A query that fails fails this step:
+          # it must not read as "no pull request". The search ranks by how well
+          # a pull request matches and lists 30 by default; 100 leaves room for
+          # the one with this head commit not to be among the first.
           PR=
           for attempt in 1 2 3; do
             [ "$attempt" = 1 ] || sleep 10
             PR=$(gh pr list -R "$REPO" --state open --search "$HEAD_SHA" \
-              --json number,headRefOid \
-              --jq "[.[] | select(.headRefOid == \"$HEAD_SHA\")][0].number // empty")
+              --json number,headRefOid --limit 100 \
+              --jq "[.[] | select(.headRefOid == \"$HEAD_SHA\")] | if length == 1 then .[0].number else empty end")
             [ -n "$PR" ] && break
           done
-          [ -n "$PR" ] || echo "no open pull request with head $HEAD_SHA: nothing to recommend"
+          # Two open pull requests can have the same head commit, a branch sent
+          # to two branches. Nothing tells which one started this run, so that
+          # counts as none: the comment must not land on the other one.
+          [ -n "$PR" ] || echo "no single open pull request with head $HEAD_SHA: nothing to recommend"
           echo "number=$PR" >> "$GITHUB_OUTPUT"
 
+  recommend:
+    needs: find
+    if: needs.find.outputs.number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Two runs of one pull request, such as a draft marked ready for review as
+    # soon as it is opened, take turns: each sees the comment the other left.
+    # GitHub lets one run of the group run and one wait; a run that arrives
+    # while one is waiting takes its place.
+    concurrency:
+      group: reviewer-recommend-${{ needs.find.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
       # Remote action: replace OWNER with the repository owner and pin the full
       # commit SHA, which the project has to review. The action checks out the
       # default branch itself and reads the pull request through the API.
-      - if: steps.pr.outputs.number != ''
-        uses: OWNER/pr-reviewer-recommender@FULL_COMMIT_SHA
+      - uses: OWNER/pr-reviewer-recommender@FULL_COMMIT_SHA
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          pull-request-number: ${{ steps.pr.outputs.number }}
+          pull-request-number: ${{ needs.find.outputs.number }}
           # top-n: '3'                  # how many reviewers to recommend and request (at least 2)
           # request-reviewers: 'false'  # post the comment only
           # dry-run: 'true'             # print to the log only; write nothing

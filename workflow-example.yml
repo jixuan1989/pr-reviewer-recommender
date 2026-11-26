@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# Usage: copy to .github/workflows/reviewer-recommend.yml of the target repository and commit
-# it to the default branch: pull_request_target only fires for a workflow file that lives
-# there. See "Usage as a GitHub Action" in README.md.
+# Usage: for repositories that may use pull_request_target - private and internal ones, and
+# public ones whose Actions event policy allows it (GitHub blocks the trigger by default in
+# public repositories from 2026-12-02). Everywhere else, the Apache Software Foundation among
+# them, use workflow-example-signal.yml with workflow-example-workflow-run.yml.
+# Copy to .github/workflows/reviewer-recommend.yml of the target repository and commit it to
+# the default branch: pull_request_target only fires for a workflow file that lives there.
+# See "Usage as a GitHub Action" in README.md.
 name: reviewer-recommend
 
 on:
@@ -19,6 +23,11 @@ jobs:
     # Drafts wait until they are marked ready for review (the ready_for_review event).
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    # Runs of one pull request take turns, so that two of them cannot both find
+    # no comment yet and each post one.
+    concurrency:
+      group: reviewer-recommend-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     steps:
       # Remote action: replace OWNER with the repository owner and pin the full commit SHA.
       # The action checks out the PR's base commit (full history) itself. Nothing from the
@@ -33,8 +42,9 @@ jobs:
       # Vendored form (action.yml, reviewer_recommender/ and LICENSE copied to
       # .github/actions/reviewer-recommender/): use these two steps instead. The local action
       # is read from the PR's base commit, so the directory has to exist on the base branch.
-      # The job holds a write token, so pin actions/checkout to a commit SHA here as well.
-      # - uses: actions/checkout@v4
+      # The job holds a write token, so actions/checkout is pinned to a commit SHA
+      # here as well, the one action.yml uses.
+      # - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       #   with:
       #     ref: ${{ github.event.pull_request.base.sha }}
       #     fetch-depth: 0

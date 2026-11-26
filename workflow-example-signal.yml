@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Usage: for repositories whose owner does not allow pull_request_target (the
-# Apache Software Foundation, from November 2026). Copy this file and
-# workflow-example-workflow-run.yml to .github/workflows/ of the default
-# branch: both are triggered only for workflow files that live there. See
+# Apache Software Foundation, from November 2026). Goes with
+# workflow-example-workflow-run.yml. This file has to be on every branch that
+# receives pull requests, that one on the default branch only. See
 # "Repositories that do not allow pull_request_target" in README.md.
 name: reviewer-signal
 
 on:
   pull_request:
-    types: [opened, ready_for_review]
-    # To run again when the PR gets new commits, add synchronize: the comment is edited in
-    # place, and reviewers who were already requested stay requested.
+    types: [opened, ready_for_review, synchronize]
+    # synchronize belongs here: the pull request is found again by its head
+    # commit, so a new head needs a new run. Without it, a push that lands
+    # before the first run looks the pull request up leaves it without a
+    # recommendation.
 
 # The definition that runs is taken from the pull request, so the PR that
 # triggers it may have changed this file. It therefore gets nothing: no token,

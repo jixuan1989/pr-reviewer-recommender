@@ -68,6 +68,10 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PR_NUMBER: ${{ inputs.pull-request-number || github.event.pull_request.number }}
+        # The branch whose commit is on disk: the PR's base branch on
+        # pull_request_target, the default branch on workflow_run. The action
+        # names it in the comment when it is not the branch the PR targets.
+        BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
         TOP_N: ${{ inputs.top-n }}
         WINDOW_DAYS: ${{ inputs.window-days }}
         REQUEST_REVIEWERS: ${{ inputs.request-reviewers }}

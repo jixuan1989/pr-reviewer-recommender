@@ -227,7 +227,7 @@ def test_identity_index_can_be_built_from_another_branch_or_commit(fake_gh):
     assert info.value.status == 404
 
 
-def test_existing_comment_is_recognised_by_marker_and_our_author(fake_gh):
+def test_existing_comments_are_recognised_by_marker_and_our_author(fake_gh):
     fake_gh.comments = [
         {"id": 1, "user": "someone", "body": MARKER + "\nnot ours"},
         *[{"id": 1000 + i, "user": "u", "body": f"filler {i}"} for i in range(120)],
@@ -235,12 +235,12 @@ def test_existing_comment_is_recognised_by_marker_and_our_author(fake_gh):
         {"id": 3, "user": "github-actions[bot]", "body": "plain bot comment"},
         {"id": 4, "user": "Alice", "body": MARKER + "\nmine"},
     ]
-    find = lambda me: action._existing_comment_id(OWNER, NAME, NUMBER, me)  # noqa: E731
-    assert find("alice") == 4                    # a user token: that account's comment
-    assert find("u") is None                     # that account has none: never somebody else's
-    assert find("someone") == 1                  # whoever holds the token owns the comment
-    assert find("github-actions") == 2           # an app token reading `/user`: "<app>[bot]"
-    assert find(None) == 2                       # `/user` refused: any bot account
+    find = lambda me: action._existing_comment_ids(OWNER, NAME, NUMBER, me)  # noqa: E731
+    assert find("alice") == [4]                  # a user token: that account's comments
+    assert find("u") == []                       # that account has none: never somebody else's
+    assert find("someone") == [1]                # whoever holds the token owns the comment
+    assert find("github-actions") == [2]         # an app token reading `/user`: "<app>[bot]"
+    assert find(None) == [2]                     # `/user` refused: any bot account
 
 
 # ---------- the action, end to end ----------
@@ -405,6 +405,60 @@ def test_action_replaces_a_comment_left_by_the_chinese_version(scenario):
     assert scenario.comments[0]["body"].startswith(action.MARKER)
 
 
+def test_action_leaves_one_comment_when_overlapping_runs_posted_two(scenario, capsys):
+    """Two runs of one pull request that overlapped each found no comment of
+    theirs and each posted one. The next run edits the newer and takes out the
+    older; what other people wrote stays."""
+    scenario.comments = [{"id": 55, "user": "github-actions[bot]", "body": action.OLD_MARKERS[0] + "\nthe earlier run"},
+                         {"id": 90, "user": "someone", "body": "a person's comment in between"},
+                         {"id": 56, "user": "github-actions[bot]", "body": MARKER + "\nthe later run"}]
+    assert action.main() == 0
+    assert [(m, p) for m, p in _no_writes(scenario) if "issues" in p] == \
+        [("PATCH", f"/{SLUG}/issues/comments/56"), ("DELETE", f"/{SLUG}/issues/comments/55")]
+    assert [c["id"] for c in scenario.comments] == [90, 56]
+    assert "took out recommendation comment 55, left behind by an earlier run" in capsys.readouterr().out
+    assert scenario.comments[-1]["body"].startswith(MARKER)
+
+
+def test_action_goes_on_when_an_old_comment_cannot_be_taken_out(scenario, capsys):
+    scenario.delete_status = 403
+    scenario.comments = [{"id": 55, "user": "github-actions[bot]", "body": MARKER + "\nthe earlier run"},
+                         {"id": 56, "user": "github-actions[bot]", "body": MARKER + "\nthe later run"}]
+    assert action.main() == 0                        # the comment of this run is up: that is what counts
+    assert [c["id"] for c in scenario.comments] == [55, 56]
+    assert scenario.comments[-1]["body"].startswith(MARKER) and REQUESTED in scenario.comments[-1]["body"]
+    out = capsys.readouterr().out
+    assert "warning: could not take out recommendation comment 55: Resource not accessible by integration (HTTP 403)" in out
+
+
+def test_action_names_the_branch_it_read_when_it_is_not_the_one_targeted(scenario, monkeypatch, capsys):
+    """Under workflow_run the default branch is what is on disk, whatever branch
+    the PR targets: the modules are looked up in that tree, and the history is
+    that of that branch. The comment says so."""
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "main")
+    assert action.main() == 0
+    lines = scenario.comments[0]["body"].splitlines()
+    assert lines[:5] == [MARKER, "", "This PR touches `java/a` and `java/b`.", "",
+                         "> ℹ️ Based on `main`, not on `release/2.0`, the branch this PR targets. "
+                         "The modules and the reviewers are those of `main`."]
+    assert "note: the pull request targets release/2.0 and main is what is on disk: " \
+        "the modules and the history are those of the latter" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("on_disk", [None, "release/2.0", " release/2.0 ", "  "])
+def test_action_adds_no_such_line_when_it_read_the_branch_targeted(scenario, monkeypatch, on_disk):
+    """Not set (the action used on its own), the same branch, the same branch with
+    spaces around it, or blank: nothing to point out."""
+    scenario.pull["base_ref"] = "release/2.0"
+    if on_disk is not None:
+        monkeypatch.setenv("BASE_REF", on_disk)
+    assert action.main() == 0
+    body = scenario.comments[0]["body"]
+    assert body.splitlines()[:4] == [MARKER, "", "This PR touches `java/a` and `java/b`.", ""]
+    assert "Based on" not in body
+
+
 def test_action_does_not_request_who_is_already_on_the_list(scenario):
     scenario.pull["requested_reviewers"] = ["Alice"]
     assert action.main() == 0
@@ -439,11 +493,31 @@ def test_action_leaves_a_draft_alone_until_it_is_ready(scenario, capsys):
     assert "a draft, nothing to recommend" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("name, value", [("PR_NUMBER", "abc"), ("TOP_N", "three"),
-                                         ("REQUEST_REVIEWERS", "maybe"), ("WINDOW_DAYS", "0")])
-def test_action_rejects_malformed_input(monkeypatch, capsys, name, value):
+@pytest.mark.parametrize("name, value", [("PR_NUMBER", "abc"), ("PR_NUMBER", "²"),   # a digit to isdigit(), not to int()
+                                         ("TOP_N", "three"), ("REQUEST_REVIEWERS", "maybe"), ("WINDOW_DAYS", "0")])
+def test_action_rejects_malformed_input(fake_gh, monkeypatch, capsys, name, value):
     monkeypatch.setenv("GITHUB_REPOSITORY", f"{OWNER}/{NAME}")
     monkeypatch.setenv("PR_NUMBER", str(NUMBER))
     monkeypatch.setenv(name, value)
     assert action.main() == 2
     assert name in capsys.readouterr().err
+    assert fake_gh.requests == []                  # refused before anything was asked
+
+
+@pytest.mark.parametrize("value, complaint", [
+    ("", "PR_NUMBER must be set: the number of the pull request"),
+    (" ", "PR_NUMBER must be the number of a pull request, not ' '"),
+    ("0", "PR_NUMBER must be the number of a pull request, not '0'"),
+    ("#12", "PR_NUMBER must be the number of a pull request, not '#12'"),
+    ("00", "PR_NUMBER must be the number of a pull request, not '00'"),
+    pytest.param("9" * 5000, "PR_NUMBER must be the number of a pull request, not", id="long"),
+])
+def test_action_says_what_is_wrong_with_the_pull_request_number(fake_gh, monkeypatch, capsys, value, complaint):
+    """`inputs.pull-request-number || github.event.pull_request.number` passes
+    anything but an empty string on, so " " or "#12" can arrive here. The answer
+    is given before the API is asked: a 404 from the API would point at the token."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", f"{OWNER}/{NAME}")
+    monkeypatch.setenv("PR_NUMBER", value)
+    assert action.main() == 2
+    assert complaint in capsys.readouterr().err
+    assert fake_gh.requests == []

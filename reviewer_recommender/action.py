@@ -11,11 +11,15 @@ Environment (set by the composite action, see action.yml):
 
 The pull request is looked up through the API by its number, so the action
 fits any trigger whose workflow can pass one (`pull_request_target` takes it
-from the event, `workflow_run` finds it first). Only the base branch is read
-from disk (the PR's base commit on `pull_request_target`, the default branch on
+from the event, `workflow_run` finds it first). Only the base side is read from
+disk (the PR's base commit on `pull_request_target`, the default branch on
 `workflow_run`) and pull request data is treated as data, so code from the PR
 is never run. Drafts are left alone: they get their recommendation when they
 are marked ready for review.
+
+When the branch on disk is not the one the PR targets — a PR against a release
+branch, under `workflow_run` — the comment says so: the modules and the history
+are then those of the branch on disk.
 
 Modes:
   dry-run                  print the comment and who would be requested
@@ -78,9 +82,20 @@ class Requests:
 
 def main() -> int:
     slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    pr_number = os.environ.get("PR_NUMBER", "").strip()
-    if "/" not in slug or not pr_number.isdigit():
-        print("error: GITHUB_REPOSITORY (owner/name) and PR_NUMBER must be set", file=sys.stderr)
+    raw_number = os.environ.get("PR_NUMBER", "")
+    pr_number = raw_number.strip()
+    # isdecimal, not isdigit: what int() takes is what isdecimal() allows,
+    # and isdigit() allows more, such as "²". The length and the zeros keep
+    # int() from raising further on (it has a limit on the digits it converts).
+    if "/" not in slug:
+        print("error: GITHUB_REPOSITORY (owner/name) must be set", file=sys.stderr)
+        return 2
+    if raw_number == "":
+        print("error: PR_NUMBER must be set: the number of the pull request", file=sys.stderr)
+        return 2
+    if not pr_number.isdecimal() or len(pr_number) > 12 or not pr_number.strip("0"):
+        # Said here, before anything is read: a 404 further on would point at the token.
+        print(f"error: PR_NUMBER must be the number of a pull request, not {raw_number!r}", file=sys.stderr)
         return 2
     owner, name = slug.split("/", 1)
     try:
@@ -112,6 +127,15 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
     if pr["draft"]:
         print(f"PR #{pr_number}: a draft, nothing to recommend until it is marked ready for review")
         return 0
+    # The branch whose commit is on disk, and the one the PR targets. They differ
+    # for a PR against another branch under `workflow_run`, where the default
+    # branch is the only one the workflow may check out: the modules are then
+    # found in a tree that may be laid out differently.
+    read = os.environ.get("BASE_REF", "").strip()
+    other = pr["baseRef"] if read and pr["baseRef"] != read else ""
+    if other:
+        print(f"note: the pull request targets {other} and {read} is what is on disk: "
+              "the modules and the history are those of the latter")
     ref = parse_time(pr["createdAt"])
 
     files = pr_files(owner, name, pr_number)
@@ -154,7 +178,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
 
     top = cands[: cfg.effective_top_n()]
     outcome = _request_reviewers(owner, name, pr_number, top, pr["reviewers"], request, dry_run)
-    body = _render(top, modules, cfg, outcome, ident)
+    body = _render(top, modules, cfg, outcome, ident, read_from=(read, other) if other else None)
     print(f"--- comment ---\n{body}\n---------------")
     if dry_run:
         print("dry-run: nothing was posted and no reviewer was requested")
@@ -204,11 +228,12 @@ def _hint(err: GhError) -> str:
 # ---------- pull request ----------
 
 def _pr_info(owner: str, name: str, pr_number: int) -> dict:
-    """author, createdAt, draft, changedFiles and the reviewers already requested."""
+    """author, createdAt, draft, changedFiles, the branch targeted and the
+    reviewers already requested."""
     data = gh_json([
         "api", f"repos/{owner}/{name}/pulls/{pr_number}", "--jq",
         "{author: .user.login, authorType: .user.type, createdAt: .created_at,"
-        " draft: .draft, changedFiles: .changed_files,"
+        " draft: .draft, changedFiles: .changed_files, baseRef: .base.ref,"
         " reviewers: [.requested_reviewers[]?.login]}",
     ])
     reviewers = {r.lower() for r in data.get("reviewers") or [] if r}
@@ -218,6 +243,7 @@ def _pr_info(owner: str, name: str, pr_number: int) -> dict:
         "createdAt": data["createdAt"],
         "draft": bool(data.get("draft")),
         "changedFiles": data.get("changedFiles") or 0,
+        "baseRef": (data.get("baseRef") or "").strip(),
         "reviewers": reviewers,
     }
 
@@ -285,8 +311,8 @@ def _token_login() -> str | None:
     return login.lower() or None
 
 
-def _existing_comment_id(owner: str, name: str, pr_number: int, me: str | None) -> int | None:
-    """Id of the recommendation comment posted earlier, if any.
+def _existing_comment_ids(owner: str, name: str, pr_number: int, me: str | None) -> list[int]:
+    """Ids of the recommendation comments posted earlier, oldest first.
 
     "Ours" = starts with our title (or the one earlier versions used) and
     authored by the token's own account. When that account is unknown, any bot
@@ -300,7 +326,7 @@ def _existing_comment_id(owner: str, name: str, pr_number: int, me: str | None) 
         "api", "--paginate", f"repos/{owner}/{name}/issues/{pr_number}/comments",
         "--jq", f".[] | select(.body | {titles}) | {{id, login: .user.login}}",
     ])
-    mine = None
+    mine = []
     for c in rows:
         login = (c.get("login") or "").lower()
         if not login:
@@ -309,39 +335,59 @@ def _existing_comment_id(owner: str, name: str, pr_number: int, me: str | None) 
         # `/user`, its comments are still authored as "<app>[bot]".
         ours = login in (me, f"{me}[bot]") if me is not None else login.endswith("[bot]")
         if ours:
-            mine = c["id"]     # keep the most recent one
+            mine.append(c["id"])
     return mine
 
 
 def _post_comment(owner: str, name: str, pr_number: int, body: str) -> None:
     """Create the recommendation comment, or edit ours in place (re-runs and
-    force-pushes do not pile up comments)."""
+    force-pushes do not pile up comments). Should there be more than one of
+    ours — two runs that overlapped can each have posted one — the newest is
+    edited and the others are taken out."""
     with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as f:
         f.write(body)
         path = f.name
     try:
-        prior = _existing_comment_id(owner, name, pr_number, _token_login())
-        if prior:
-            gh_api(["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{prior}",
+        earlier = _existing_comment_ids(owner, name, pr_number, _token_login())
+        if earlier:
+            gh_api(["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{earlier[-1]}",
                     "-F", f"body=@{path}"])
-            print(f"updated recommendation comment {prior} in place")
+            print(f"updated recommendation comment {earlier[-1]} in place")
         else:
             gh_api(["api", "-X", "POST", f"repos/{owner}/{name}/issues/{pr_number}/comments",
                     "-F", f"body=@{path}"])
             print("posted recommendation comment")
+        for extra in earlier[:-1]:
+            _take_out(owner, name, extra)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
 
 
+def _take_out(owner: str, name: str, comment_id: int) -> None:
+    """Delete a recommendation comment an overlapping run left behind. A
+    failure to is reported, not fatal: the comment of this run is already up."""
+    try:
+        gh_api(["api", "-X", "DELETE", f"repos/{owner}/{name}/issues/comments/{comment_id}"])
+        print(f"took out recommendation comment {comment_id}, left behind by an earlier run")
+    except GhError as e:
+        print(f"warning: could not take out recommendation comment {comment_id}: {_reason(e)}")
+
+
 # ---------- rendering ----------
 
 def _render(
-    cands: list[Candidate], modules: list[str], cfg: Config, outcome: Requests, ident=None
+    cands: list[Candidate], modules: list[str], cfg: Config, outcome: Requests, ident=None,
+    read_from: tuple[str, str] | None = None,
 ) -> str:
+    """`read_from`: (the branch whose commit was on disk, the branch the PR
+    targets) when they differ."""
     show = ident.display if ident else (lambda login: login)
     named = [m for m in modules if m != UNASSIGNED]
     lines = [MARKER, "", _modules_line(named), ""]
+    if read_from:
+        lines += [f"> ℹ️ Based on `{read_from[0]}`, not on `{read_from[1]}`, the branch this PR targets. "
+                  f"The modules and the reviewers are those of `{read_from[0]}`.", ""]
     if cfg.is_low_confidence(cands[0].evidence_count):
         # `(root)` is not counted as evidence, so for a PR outside every module
         # the count is 0 by construction: say what is actually the matter.
