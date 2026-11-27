@@ -9,10 +9,9 @@ name: reviewer-signal
 on:
   pull_request:
     types: [opened, ready_for_review, synchronize, reopened]
-    # synchronize belongs here: the pull request is found again by its head
-    # commit, so a new head needs a new run. Without it, a push that lands
-    # before the first run looks the pull request up leaves it without a
-    # recommendation.
+    # synchronize belongs here: only an event starts a run, and only a run
+    # recommends. Without it, a push after the opening starts no run, so
+    # what it changed is not recommended for.
     # reopened: one closed and opened again is recommended for as on opening.
 
 # The definition that runs is taken from the pull request, so the PR that

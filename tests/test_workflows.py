@@ -217,13 +217,14 @@ LOOKUP_SCRIPT = [
     "# would shift into its place — a pull request whose fork is gone",
     "# names neither the owner nor the repository of its head.",
     "sep=$'\\x1f'",
+    "time_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'",
     "run=$(gh api \"repos/$REPO/actions/runs/$RUN_ID\" \\",
     "--jq '[.head_sha, .head_branch, (.head_repository.full_name // \"\"), .created_at] | map(tostring) | join(\"\\u001f\")') \\",
     "|| { echo \"::error::could not read what run $RUN_ID was\"; exit 1; }",
     "IFS=$sep read -r run_sha branch head_repo created <<< \"$run\" || true",
     "if [[ \"$run_sha\" != \"$HEAD_SHA\" || -z \"$branch\" ]] \\",
     "|| [[ ! \"$head_repo\" =~ ^[^/]+/[^/]+$ ]] \\",
-    "|| [[ ! \"$created\" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then",
+    "|| [[ ! \"$created\" =~ $time_re ]]; then",
     "# The repository of the head has to be an owner and a name, and",
     "# nothing more: the listing below is asked for by that owner.",
     "# Said with blanks where the separators were, which the log would not show.",
@@ -233,77 +234,104 @@ LOOKUP_SCRIPT = [
     "stamp() { local d=${1//[^0-9]/}; echo \"${d:0:14}\"; }",
     "lower() { printf '%s' \"$1\" | tr '[:upper:]' '[:lower:]'; }",
     "# Says which pull request started the run, from what the listing",
-    "# lists. A candidate has the head commit of the run on the branch the",
-    "# run was on, in the repository the run's head is in — the same",
-    "# commit on another branch, or in another repository, is another",
-    "# pull request's — and was open when the run was created: one opened",
-    "# after it, to the second, did not exist to start it. Of the",
-    "# candidates, the open ones and the ones closed since the run was",
-    "# created may have started it; one closed before it was created was",
-    "# not open to. One open and none closed since: that is the one.",
-    "# More than one: nothing tells which. None open but one closed",
-    "# since: that one, closed or merged in the meantime.",
+    "# lists. It was started by a pull request that was open, on the branch",
+    "# the run was on, when the run was created. Of the pull requests on",
+    "# that branch, one opened after the run was created did not exist to",
+    "# start it, and one closed before was not open to; every other is",
+    "# kept as a candidate, whatever head it has now: the listing gives",
+    "# the head as it is now, and the one that started the run may have",
+    "# been pushed to, or closed, since. Gone by its head, a later pull",
+    "# request with the run's head commit on the same branch would pass",
+    "# for it, and be written to. A head in another repository than the",
+    "# run's is another pull request's, and is left out. One whose head",
+    "# repository is not named — its fork is gone — may be the one's: it",
+    "# is counted, and not taken for it. One candidate, with the head",
+    "# commit of the run and its repository named: that is the one. More",
+    "# than one: nothing tells which. None with the head commit of the run:",
+    "# nothing to recommend, as the one that started it was pushed to since.",
+    "# Every line is checked for its shape first. A line not understood is",
+    "# neither \"another pull request\" nor \"none found\": taken for either, it",
+    "# would leave a green run that wrote to the wrong pull request, or to",
+    "# none.",
     "classify() {",
-    "local number state oid ref owner name closed opened listed=0",
-    "local open=() since=() all=()",
-    "while IFS=$sep read -r number state oid ref owner name closed opened; do",
+    "local number state merged oid ref owner name closed opened listed=0 place",
+    "local numbers=() states=() with_head=() unnamed=()",
+    "while IFS=$sep read -r number state merged oid ref owner name closed opened; do",
     "[ -n \"$number\" ] || continue",
-    "if [[ ! \"$number\" =~ ^[1-9][0-9]*$ || ! \"$state\" =~ ^(OPEN|CLOSED|MERGED)$ ]] \\",
-    "|| [[ ! \"$oid\" =~ ^[0-9a-f]{40}$ ]] \\",
-    "|| [[ ! \"$opened\" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \\",
-    "|| [[ \"$state\" != OPEN && ! \"$closed\" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then",
-    "echo \"::error::a line of the listing's answer is not as expected: $number $state $oid $closed $opened\"",
+    "shaped=yes",
+    "[[ \"$number\" =~ ^[1-9][0-9]*$ ]] || shaped=no",
+    "[[ \"$state\" =~ ^(open|closed)$ ]] || shaped=no",
+    "[[ \"$merged\" =~ ^(yes|no)$ ]] || shaped=no",
+    "[[ \"$oid\" =~ ^[0-9a-f]{40}$ ]] || shaped=no",
+    "[ -n \"$ref\" ] || shaped=no",
+    "[[ \"$opened\" =~ $time_re ]] || shaped=no",
+    "if [ -n \"$owner\" ] && [ -n \"$name\" ]; then place=named",
+    "elif [ -z \"$owner\" ] && [ -z \"$name\" ]; then place=none",
+    "else shaped=no; place=none",
+    "fi",
+    "if [ \"$state\" = open ]; then",
+    "if [ \"$merged\" != no ] || [ -n \"$closed\" ]; then shaped=no; fi",
+    "else",
+    "[[ \"$closed\" =~ $time_re ]] || shaped=no",
+    "fi",
+    "if [ \"$shaped\" = no ]; then",
+    "echo \"::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened\"",
     "return 1",
     "fi",
     "listed=$((listed + 1))",
-    "# Opened after the run was created: not the one that started it.",
+    "[ \"$ref\" = \"$branch\" ] || continue",
+    "if [ \"$place\" = named ] && [ \"$(lower \"$owner\")/$(lower \"$name\")\" != \"$(lower \"$head_repo\")\" ]; then continue; fi",
     "[[ \"$(stamp \"$opened\")\" > \"$(stamp \"$created\")\" ]] && continue",
-    "[ \"$oid\" = \"$HEAD_SHA\" ] && [ \"$ref\" = \"$branch\" ] \\",
-    "&& [ \"$(lower \"$owner\")/$(lower \"$name\")\" = \"$(lower \"$head_repo\")\" ] || continue",
-    "if [ \"$state\" = OPEN ]; then",
-    "open+=(\"$number\")",
-    "elif [[ \"$(stamp \"$closed\")\" > \"$(stamp \"$created\")\" || \"$(stamp \"$closed\")\" == \"$(stamp \"$created\")\" ]]; then",
-    "since+=(\"$number\")",
-    "fi",
+    "if [ \"$state\" != open ] && [[ \"$(stamp \"$closed\")\" < \"$(stamp \"$created\")\" ]]; then continue; fi",
+    "numbers+=(\"$number\")",
+    "states+=(\"$state\")",
+    "if [ \"$oid\" = \"$HEAD_SHA\" ]; then with_head+=(\"$number\"); fi",
+    "if [ \"$place\" = none ]; then unnamed+=(\"$number\"); fi",
     "done <<< \"$rows\"",
-    "if [ \"${#open[@]}\" = 1 ] && [ \"${#since[@]}\" = 0 ]; then",
-    "found=\"number:${open[0]}\"",
-    "elif [ \"$((${#open[@]} + ${#since[@]}))\" -gt 1 ]; then",
-    "all=(\"${open[@]}\" \"${since[@]}\")",
-    "found=\"several:$(printf '%s\\n' \"${all[@]}\" | sort -n | paste -sd, -)\"",
-    "elif [ \"${#since[@]}\" = 1 ]; then",
-    "found=\"closed:${since[0]}\"",
-    "else",
+    "if [ \"${#numbers[@]}\" -gt 1 ]; then",
+    "all=$(printf '%s\\n' \"${numbers[@]}\" | sort -n | paste -sd, -)",
+    "heads=$(printf '%s\\n' \"${with_head[@]}\" | sort -n | paste -sd, -)",
+    "found=\"several:$all:$heads\"",
+    "elif [ \"${#numbers[@]}\" = 0 ] || [ \"${#with_head[@]}\" = 0 ]; then",
     "found=\"none:$listed\"",
+    "elif [ \"${#unnamed[@]}\" = 1 ]; then",
+    "found=\"unknown:${numbers[0]}\"",
+    "elif [ \"${states[0]}\" = open ]; then",
+    "found=\"number:${numbers[0]}\"",
+    "else",
+    "found=\"closed:${numbers[0]}\"",
     "fi",
     "}",
     "# Lists the pull requests whose head is the branch the run was on,",
     "# in the repository the run's head is in: open, closed and merged",
     "# alike, from a fork or from a branch of this repository, and from",
     "# a branch that is gone since. Nothing else says which pull",
-    "# requests from a fork carry this head. A run names the pull",
+    "# requests from a fork are on that branch. A run names the pull",
     "# request that started it only for one from a branch of this",
-    "# repository. The search leaves a pull request from a fork out now",
-    "# and then — of twelve closed ones looked at on 2026-11-26, one;",
-    "# of twelve in each of two repositories a day later, none — and a",
-    "# closed one is just what tells a run made for a pull request",
-    "# closed since from another with the same head: left out, that",
-    "# other is taken for the one that started the run, and written to.",
-    "# Asked once: none found is the normal answer once the author",
-    "# pushed again — the head has moved on, and that push starts a run",
-    "# of its own — and a listing that failed fails this step, for it",
-    "# must not read as \"no pull request\".",
+    "# repository. Not the search for the head commit: it left a pull",
+    "# request from a fork out now and then — of twelve closed ones",
+    "# looked at on 2026-11-26, one; of twelve in each of two",
+    "# repositories a day later, none — and one left out is one",
+    "# candidate the fewer. The one that started the run gone from the",
+    "# list, another on that branch is taken for it, and written to.",
+    "# Asked once: none found is the usual answer once the author pushed",
+    "# again — the head has moved on, and that push starts a run of its",
+    "# own — and a listing that failed fails this step, for it must not",
+    "# read as \"no pull request\".",
     "rows=$(gh api -X GET \"repos/$REPO/pulls\" -f \"head=${head_repo%%/*}:$branch\" -f state=all -f per_page=100 \\",
     "--paginate \\",
-    "--jq '.[] | [.number, (if .state == \"open\" then \"OPEN\" elif .merged_at != null then \"MERGED\" else \"CLOSED\" end), .head.sha, .head.ref, (.head.repo.owner.login // \"\"), (.head.repo.name // \"\"), (.closed_at // \"\"), (.created_at // \"\")] | map(tostring) | join(\"\\u001f\")') \\",
+    "--jq '.[] | [.number, .state, (if .merged_at != null then \"yes\" else \"no\" end), .head.sha, (.head.ref // \"\"), (.head.repo.owner.login // \"\"), (.head.repo.name // \"\"), (.closed_at // \"\"), (.created_at // \"\")] | map(tostring) | join(\"\\u001f\")') \\",
     "|| { echo \"::error::could not list the pull requests whose head is the branch the run was on\"; exit 1; }",
     "classify",
     "PR=",
     "case \"$found\" in",
     "number:*) PR=${found#number:} ;;",
-    "several:*) list=${found#several:}; echo \"several pull requests have the head commit of the run on the branch the run was on: #${list//,/, #}. Open, or closed since the run was created: nothing tells which one started it, nothing to recommend\" ;;",
-    "closed:*) echo \"the pull request with the head commit of the run on the branch the run was on (#${found#closed:}) was closed after the run was created: nothing to recommend\" ;;",
-    "none:*) echo \"no open pull request that was open when the run was created has the head commit of the run on the branch the run was on, among the ${found#none:} the listing listed: nothing to recommend\" ;;",
+    "several:*) both=${found#several:}; all=${both%%:*}; heads=${both#*:}",
+    "if [ -n \"$heads\" ]; then heads=\" #${heads//,/, #}\"; else heads=\" none\"; fi",
+    "echo \"several pull requests were open on the branch the run was on when the run was created: #${all//,/, #} — with the head commit of the run now:$heads. Nothing tells which one started it, nothing to recommend\" ;;",
+    "closed:*) echo \"the pull request with the head commit of the run on the branch the run was on (#${found#closed:}) was open when the run was created and is closed since: nothing to recommend\" ;;",
+    "unknown:*) echo \"the pull request with the head commit of the run on the branch the run was on (#${found#unknown:}) does not say which repository its head is in: nothing to recommend\" ;;",
+    "none:*) echo \"no pull request that was open when the run was created has the head commit of the run now, on the branch the run was on, among the ${found#none:} the listing listed: nothing to recommend\" ;;",
     "*) echo \"::error::unexpected answer: $found\"; exit 1 ;;",
     "esac",
     "echo \"number=$PR\" >> \"$GITHUB_OUTPUT\"",
@@ -315,14 +343,14 @@ LOOKUP_SCRIPT = [
 RUN_ID = "123"
 RUN_ARGV = ["api", f"repos/o/r/actions/runs/{RUN_ID}", "--jq",
             '[.head_sha, .head_branch, (.head_repository.full_name // ""), .created_at] | map(tostring) | join("\\u001f")']
-LIST_JQ = ('.[] | [.number, (if .state == "open" then "OPEN" elif .merged_at != null then "MERGED" else "CLOSED" end), '
-           '.head.sha, .head.ref, (.head.repo.owner.login // ""), (.head.repo.name // ""), (.closed_at // ""), '
-           '(.created_at // "")] | map(tostring) | join("\\u001f")')
+LIST_JQ = ('.[] | [.number, .state, (if .merged_at != null then "yes" else "no" end), .head.sha, (.head.ref // ""), '
+           '(.head.repo.owner.login // ""), (.head.repo.name // ""), (.closed_at // ""), (.created_at // "")] '
+           '| map(tostring) | join("\\u001f")')
 
 
 def _list_argv(owner="someone", branch="feature/x"):
     """The listing as the lookup asks for it: this repository's pull requests,
-    in every state, whose head is `owner:branch`, all of them, eight fields."""
+    in every state, whose head is `owner:branch`, all of them, nine fields."""
     return ["api", "-X", "GET", "repos/o/r/pulls", "-f", f"head={owner}:{branch}", "-f", "state=all",
             "-f", "per_page=100", "--paginate", "--jq", LIST_JQ]
 
@@ -421,18 +449,17 @@ OPENED = "2026-11-25T12:00:00Z"         # opened the day before: existed when th
 LATER = "2026-11-26T12:00:01Z"          # opened after that: did not exist to start the run
 OTHER = "f" * 40                        # another head commit
 
-
 SEP = "\x1f"      # between the fields of a line, as the lookup reads them
 
 
-def _row(number, state, head, branch="feature/x", repo="someone/fork", closed="", opened=OPENED):
+def _row(number, state, head, merged="no", branch="feature/x", repo="someone/fork", closed="", opened=OPENED):
     """A line of what the listing prints for a pull request: its number, state
-    (OPEN, CLOSED or MERGED, as the filter writes it), head commit, branch,
-    the owner and the name of the head repository (neither for one whose fork
-    is gone), when it was closed (nothing while it is open), and when it was
-    opened."""
+    (open or closed, as the API says it), whether it was merged, head commit,
+    branch, the owner and the name of the head repository (neither for one
+    whose fork is gone), when it was closed (nothing while it is open), and
+    when it was opened."""
     owner, name = repo.split("/")
-    return SEP.join([str(number), state, head, branch, owner, name, closed, opened])
+    return SEP.join([str(number), state, merged, head, branch, owner, name, closed, opened])
 
 
 def _run_row(sha=SHA, branch="feature/x", repo="someone/fork", created=CREATED):
@@ -443,31 +470,52 @@ def _run_row(sha=SHA, branch="feature/x", repo="someone/fork", created=CREATED):
 
 RUN = _run_row()
 
-NONE = ("no open pull request that was open when the run was created has the head commit of the run on the branch the run was on, "
-        "among the {listed} the listing listed: nothing to recommend")
-SEVERAL = ("several pull requests have the head commit of the run on the branch the run was on: #8, #42. "
-           "Open, or closed since the run was created: nothing tells which one started it, nothing to recommend")
-CLOSED = ("the pull request with the head commit of the run on the branch the run was on (#8) "
-          "was closed after the run was created: nothing to recommend")
+NONE = ("no pull request that was open when the run was created has the head commit of the run now, on the branch "
+        "the run was on, among the {listed} the listing listed: nothing to recommend")
+SEVERAL = ("several pull requests were open on the branch the run was on when the run was created: #{all} — "
+           "with the head commit of the run now:{heads}. Nothing tells which one started it, nothing to recommend")
+CLOSED = ("the pull request with the head commit of the run on the branch the run was on (#{number}) was open when "
+          "the run was created and is closed since: nothing to recommend")
+UNKNOWN = ("the pull request with the head commit of the run on the branch the run was on (#{number}) does not say "
+           "which repository its head is in: nothing to recommend")
 
 
-def _run_lookup(tmp_path, plan, head_sha=SHA, run_id=RUN_ID, run=RUN, prs="", run_json="", prs_json=""):
+@pytest.fixture(scope="session")
+def stand_in(tmp_path_factory) -> Path:
+    """The stand-in for `gh`, in a directory of its own and written once for
+    the run. It keeps nothing of its own: how it was called goes to the files
+    the environment of the call names, in the directory of that call. Written
+    for each test instead, it would be the same file and the tests would come
+    out the same, only slower: on macOS a script takes a third of a second to
+    run the first time after it was written, and milliseconds after that, and
+    that is most of what these tests wait for there."""
+    path = tmp_path_factory.mktemp("stand-in") / "gh"
+    path.write_text(STUB_GH, encoding="utf-8")
+    path.chmod(0o755)
+    return path.parent
+
+
+def _run_lookup(tmp_path, stand_in, plan, head_sha=SHA, run_id=RUN_ID, run=RUN, prs="", run_json="", prs_json="", replace=None):
     """Run the lookup step's script the way GitHub runs a `run:` block that names
-    no shell — `bash -e` — with the stand-in for `gh` ahead in PATH, and with
-    no other command it could call. Returns the process, what was written to
-    GITHUB_OUTPUT, and the arguments of every `gh` call. `plan` says what each
-    call is answered with, one entry per call (STUB_GH); `run` is what the API
-    prints for the run, `prs` what the listing prints."""
+    no shell — `bash -e` — with the stand-in for `gh` that `stand_in` holds
+    ahead in PATH, and with no other command it could call. Returns the
+    process, what was written to GITHUB_OUTPUT, and the arguments of every
+    `gh` call. `plan` says what each call is answered with, one entry per
+    call (STUB_GH); `run` is what the API prints for the run, `prs` what the
+    listing prints. `replace` is a text of the script and what is to stand in
+    its place, where a test needs the step to be given something of its own
+    that no answer of the API brings about."""
+    text = "\n".join(_run_scripts(_lookup_step())) + "\n"
+    if replace:
+        assert text.count(replace[0]) == 1, "the text to replace is not in the script exactly once"
+        text = text.replace(*replace)
     script = tmp_path / "lookup.sh"
-    script.write_text("\n".join(_run_scripts(_lookup_step())) + "\n",
-                      encoding="utf-8")
+    script.write_text(text, encoding="utf-8")
     calls, argv = tmp_path / "calls", tmp_path / "argv"
-    (tmp_path / "gh").write_text(STUB_GH, encoding="utf-8")
-    (tmp_path / "gh").chmod(0o755)
     output = tmp_path / "output"
     proc = subprocess.run(
         [BASH, "-e", str(script)],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "GH_PLAN": plan, "GH_CALLS": str(calls), "GH_ARGS": str(argv),
+        env={"PATH": f"{stand_in}:/usr/bin:/bin", "GH_PLAN": plan, "GH_CALLS": str(calls), "GH_ARGS": str(argv),
              "GH_RUN": run, "GH_PRS": prs, "GH_RUN_JSON": run_json, "GH_PRS_JSON": prs_json,
              "GH_TOKEN": "t", "REPO": "o/r", "RUN_ID": run_id, "HEAD_SHA": head_sha, "GITHUB_OUTPUT": str(output)},
         capture_output=True, text=True,
@@ -485,27 +533,27 @@ def _said(proc) -> list[str]:
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("prs, listed", [
     ("", 0),                                    # nothing has that head any more
-    (_row(42, "OPEN", OTHER), 1),               # pushed to again: listed, with the head it has now
+    (_row(42, "open", OTHER), 1),               # pushed to again: listed, with the head it has now
 ])
-def test_lookup_asks_once_and_says_when_no_pull_request_is_found(tmp_path, prs, listed):
+def test_lookup_asks_once_and_says_when_no_pull_request_is_found(tmp_path, stand_in, prs, listed):
     """The listing is the API's own, not an index of it, and is asked once.
     None found is the normal answer once the author pushed again: the head of
     the pull request has moved on, and that push starts a run of its own. What
     is said is how many were listed, so that a listing that came back short
     would show, and not read as "the author pushed again"."""
-    proc, output, argv = _run_lookup(tmp_path, "run,prs", prs=prs)
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=prs)
     assert (proc.returncode, output) == (0, NOT_FOUND)
     assert _said(proc) == [NONE.format(listed=listed)] and proc.stderr == ""
     assert argv == [RUN_ARGV, LIST_ARGV]
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_lookup_reads_the_run_first_and_then_lists_by_its_head(tmp_path):
-    proc, output, argv = _run_lookup(tmp_path, "run,prs", prs=_row(42, "OPEN", SHA))
+def test_lookup_reads_the_run_first_and_then_lists_by_its_head(tmp_path, stand_in):
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=_row(42, "open", SHA))
     assert (proc.returncode, output, proc.stdout, proc.stderr) == (0, "number=42\n", "", "")
     # The run by its number; then this repository's pull requests in every
     # state whose head is the branch the run was on, in the repository of that
-    # head: all of them, eight fields.
+    # head: all of them, nine fields.
     assert argv == [RUN_ARGV, LIST_ARGV]
 
 
@@ -517,75 +565,113 @@ def test_lookup_reads_the_run_first_and_then_lists_by_its_head(tmp_path):
     ("dependabot/npm_and_yarn/dir/pkg-1.2.3", "an-org/fork"),
     ("x", "acme/widgets"),                          # from a branch of this repository
 ])
-def test_lookup_asks_for_the_head_the_run_names(tmp_path, branch, repo):
+def test_lookup_asks_for_the_head_the_run_names(tmp_path, stand_in, branch, repo):
     """The head asked for is the owner of the repository the run's head is in,
     and the branch the run was on — both as the run names them."""
-    proc, output, argv = _run_lookup(tmp_path, "run,prs", run=_run_row(branch=branch, repo=repo),
-                                     prs=_row(42, "OPEN", SHA, branch=branch, repo=repo))
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", run=_run_row(branch=branch, repo=repo),
+                                     prs=_row(42, "open", SHA, branch=branch, repo=repo))
     assert (proc.returncode, output) == (0, "number=42\n")
     assert argv == [RUN_ARGV, _list_argv(owner=repo.split("/")[0], branch=branch)]
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("rows, written, said", [
-    (_row(42, "OPEN", SHA), "number=42\n", []),
+    (_row(42, "open", SHA), "number=42\n", []),
+    (_row(42, "closed", SHA, closed=AFTER), NOT_FOUND, [CLOSED.format(number=42)]),
+    (_row(42, "closed", SHA, merged="yes", closed=AFTER), NOT_FOUND, [CLOSED.format(number=42)]),
+    (_row(42, "closed", SHA, closed=CREATED), NOT_FOUND, [CLOSED.format(number=42)]),
     # The head commit alone is not enough: it has to be on the branch the run
     # was on, in the repository the run's head is in. Each line is checked for
     # it, whatever the listing was asked for.
-    (_row(42, "OPEN", SHA, branch="feature/y"), NOT_FOUND, [NONE.format(listed=1)]),
-    (_row(42, "OPEN", SHA, repo="someone/other-fork"), NOT_FOUND, [NONE.format(listed=1)]),
-    (_row(42, "OPEN", SHA, repo="other/fork"), NOT_FOUND, [NONE.format(listed=1)]),
-    (_row(42, "OPEN", SHA, repo="SomeOne/Fork"), "number=42\n", []),          # GitHub does not mind the case
+    (_row(42, "open", SHA, branch="feature/y"), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(42, "open", SHA, repo="someone/other-fork"), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(42, "open", SHA, repo="other/fork"), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(42, "open", SHA, repo="SomeOne/Fork"), "number=42\n", []),          # GitHub does not mind the case
     # … and it has to have been open when the run was created. Another pull
     # request can carry the same head commit: on another branch of the same fork,
     # or from the fork into another repository. One opened after the run did not
     # exist to start it, and is left out whatever its state.
-    (_row(42, "OPEN", SHA, opened=LATER), NOT_FOUND, [NONE.format(listed=1)]),
-    (_row(42, "OPEN", SHA, opened=CREATED), "number=42\n", []),                # opened in the second the run
-    (_row(42, "CLOSED", SHA, closed=AFTER, opened=LATER), NOT_FOUND, [NONE.format(listed=1)]),
-    (_row(8, "CLOSED", SHA, closed=AFTER, opened=CREATED), NOT_FOUND, [CLOSED]),
-    # The one that started the run was closed in the meantime, and another pull
-    # request carries the same head, opened after the run. Both are listed. The
-    # closed one is the one found — nothing to recommend — and the other is not
-    # taken for it, in whatever order they come.
-    (_row(8, "CLOSED", SHA, closed=AFTER) + "\n" + _row(42, "OPEN", SHA, opened=LATER), NOT_FOUND, [CLOSED]),
-    (_row(42, "OPEN", SHA, opened=LATER) + "\n" + _row(8, "CLOSED", SHA, closed=AFTER), NOT_FOUND, [CLOSED]),
+    (_row(42, "open", SHA, opened=LATER), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(42, "open", SHA, opened=CREATED), "number=42\n", []),                # opened in the second the run
+    (_row(42, "closed", SHA, closed=AFTER, opened=LATER), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(8, "closed", SHA, closed=AFTER, opened=CREATED), NOT_FOUND, [CLOSED.format(number=8)]),
+    # Another pull request carries the same head, opened after the run, in
+    # whatever order they come. The one closed since is the one found — nothing
+    # to recommend — and the other is not taken for it.
+    (_row(8, "closed", SHA, closed=AFTER) + "\n" + _row(42, "open", SHA, opened=LATER),
+     NOT_FOUND, [CLOSED.format(number=8)]),
+    (_row(42, "open", SHA, opened=LATER) + "\n" + _row(8, "closed", SHA, closed=AFTER),
+     NOT_FOUND, [CLOSED.format(number=8)]),
     # One opened after the run is left out whatever its state. Open, it must
     # not make two out of the one that started the run: it is left out for when
     # it was opened, not for another head commit.
-    (_row(7, "OPEN", SHA, opened=LATER) + "\n" + _row(42, "OPEN", SHA), "number=42\n", []),
-    (_row(42, "OPEN", SHA) + "\n" + _row(7, "OPEN", SHA, opened=LATER), "number=42\n", []),
-    # Listed, and not this pull request: another head commit on the branch.
+    (_row(7, "open", SHA, opened=LATER) + "\n" + _row(42, "open", SHA), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(7, "open", SHA, opened=LATER), "number=42\n", []),
+    # One closed before the run was created was not open to start it — on the
+    # same branch, with the run's head commit or without.
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, closed=BEFORE), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, merged="yes", closed="2026-11-25T12:00:01Z"), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", OTHER, closed=BEFORE), "number=42\n", []),
+    (_row(8, "closed", SHA, closed=BEFORE), NOT_FOUND, [NONE.format(listed=1)]),
+    # Another branch altogether: not counted, whatever its head and its state.
     # Blank lines are skipped.
-    ("\n" + _row(7, "OPEN", OTHER) + "\n" + _row(8, "OPEN", SHA, branch="feature/y")
-     + "\n" + _row(42, "OPEN", SHA) + "\n\n", "number=42\n", []),
+    ("\n" + _row(7, "open", OTHER, branch="feature/y") + "\n" + _row(8, "open", SHA, branch="feature/y")
+     + "\n" + _row(42, "open", SHA) + "\n\n", "number=42\n", []),
+    (_row(7, "open", OTHER, branch="feature/y") + "\n" + _row(8, "open", OTHER, branch="feature/y"),
+     NOT_FOUND, [NONE.format(listed=2)]),
+    # Another repository altogether: not counted either.
+    (_row(7, "open", OTHER, repo="other/fork") + "\n" + _row(42, "open", SHA), "number=42\n", []),
+    (_row(7, "closed", OTHER, repo="other/fork", closed=AFTER) + "\n" + _row(42, "open", SHA), "number=42\n", []),
+    # The one that started the run was pushed to since, and nothing else is on
+    # the branch: not found. That push starts a run of its own.
+    (_row(42, "closed", OTHER, closed=AFTER), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(42, "closed", OTHER, merged="yes", closed=AFTER), NOT_FOUND, [NONE.format(listed=1)]),
+    # The one that started the run was pushed to since, and another pull
+    # request on the same branch has the run's head commit now. Both were open
+    # on that branch when the run was created — the listing gives each head as
+    # it is now — and nothing tells which one started it. Gone by its head,
+    # the other would be the one left, and be written to.
+    (_row(8, "open", OTHER) + "\n" + _row(42, "open", SHA),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #42")]),
+    (_row(8, "closed", OTHER, closed=AFTER) + "\n" + _row(42, "open", SHA),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #42")]),
+    (_row(8, "closed", OTHER, merged="yes", closed=AFTER) + "\n" + _row(42, "open", SHA),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(8, "open", OTHER) + "\n" + _row(9, "closed", OTHER, closed=AFTER),
+     NOT_FOUND, [SEVERAL.format(all="8, #9, #42", heads=" #42")]),
+    (_row(42, "closed", SHA, merged="yes", closed=AFTER) + "\n" + _row(8, "closed", OTHER, closed=AFTER),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #42")]),
+    (_row(42, "closed", OTHER, closed=AFTER) + "\n" + _row(8, "closed", OTHER, merged="yes", closed=AFTER),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" none")]),
+    # Several with the run's head commit: the same commit on the same branch,
+    # in the same repository. Nothing to recommend, whichever is open and
+    # whichever is closed since.
+    (_row(8, "open", SHA) + "\n" + _row(42, "open", SHA),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #8, #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, closed=AFTER),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #8, #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, merged="yes", closed=CREATED),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #8, #42")]),
     # A pull request whose fork is gone names neither the owner nor the repository
     # of its head: two empty fields in the middle of the line, which stay where
-    # they are. Closed before the run was created, it is no candidate — and, of
-    # another head, it must not fail the lookup of the one that is.
-    (_row(7, "CLOSED", OTHER, repo="/", closed=BEFORE) + "\n" + _row(42, "OPEN", SHA), "number=42\n", []),
-    (_row(7, "MERGED", OTHER, repo="/", closed=BEFORE) + "\n" + _row(42, "OPEN", SHA), "number=42\n", []),
-    (_row(7, "CLOSED", SHA, repo="/", closed=AFTER) + "\n" + _row(42, "OPEN", SHA), "number=42\n", []),
-    (_row(7, "CLOSED", SHA, repo="/", closed=AFTER), NOT_FOUND, [NONE.format(listed=1)]),
-    # Several may have started the run: two that are open —
-    (_row(8, "OPEN", SHA) + "\n" + _row(42, "OPEN", SHA), NOT_FOUND, [SEVERAL]),
-    # — or one open and one closed since the run was created, as when the pull
-    # request that started the run was closed before the lookup came round and
-    # another has the same head. Neither is written to.
-    (_row(42, "OPEN", SHA) + "\n" + _row(8, "CLOSED", SHA, closed=AFTER), NOT_FOUND, [SEVERAL]),
-    (_row(42, "OPEN", SHA) + "\n" + _row(8, "MERGED", SHA, closed=CREATED), NOT_FOUND, [SEVERAL]),
-    # One closed before the run was created was not open to start it.
-    (_row(42, "OPEN", SHA) + "\n" + _row(8, "CLOSED", SHA, closed=BEFORE), "number=42\n", []),
-    (_row(42, "OPEN", SHA) + "\n" + _row(8, "MERGED", SHA, closed="2026-11-25T12:00:01Z"), "number=42\n", []),
-    # None open and one closed since: that is the one, closed or merged in the
-    # meantime. Nothing to recommend.
-    (_row(8, "CLOSED", SHA, closed=AFTER), NOT_FOUND, [CLOSED]),
-    (_row(8, "MERGED", SHA, closed=AFTER), NOT_FOUND, [CLOSED]),
-    # None open, none closed since: not found.
-    (_row(8, "CLOSED", SHA, closed=BEFORE), NOT_FOUND, [NONE.format(listed=1)]),
+    # they are. It may be on the branch the run was on, so it is counted —
+    # closed before the run was created, it is no candidate — and it is never
+    # taken for the one that started it: alone, the run says so; with another,
+    # there are two.
+    (_row(7, "closed", OTHER, repo="/", closed=BEFORE) + "\n" + _row(42, "open", SHA), "number=42\n", []),
+    (_row(7, "closed", OTHER, merged="yes", repo="/", closed=BEFORE) + "\n" + _row(42, "open", SHA), "number=42\n", []),
+    (_row(7, "closed", SHA, repo="/", closed=AFTER) + "\n" + _row(42, "open", SHA),
+     NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #7, #42")]),
+    (_row(7, "open", OTHER, repo="/") + "\n" + _row(42, "open", SHA),
+     NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #42")]),
+    (_row(7, "closed", SHA, repo="/", closed=AFTER), NOT_FOUND, [UNKNOWN.format(number=7)]),
+    (_row(7, "open", SHA, repo="/"), NOT_FOUND, [UNKNOWN.format(number=7)]),
+    (_row(42, "open", OTHER, repo="/"), NOT_FOUND, [NONE.format(listed=1)]),
+    # Nothing at all.
+    ("", NOT_FOUND, [NONE.format(listed=0)]),
 ])
-def test_lookup_takes_a_pull_request_only_when_it_is_the_one_that_started_the_run(tmp_path, rows, written, said):
-    proc, output, argv = _run_lookup(tmp_path, "run,prs", prs=rows)
+def test_lookup_takes_a_pull_request_only_when_it_is_the_one_that_started_the_run(tmp_path, stand_in, rows, written, said):
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=rows)
     assert (proc.returncode, output) == (0, written)
     assert argv == [RUN_ARGV, LIST_ARGV]                 # the run and the listing, each once
     assert _said(proc) == said and proc.stderr == ""
@@ -605,12 +691,12 @@ def test_lookup_takes_a_pull_request_only_when_it_is_the_one_that_started_the_ru
     "",
     "only one field",
 ])
-def test_lookup_fails_when_the_run_does_not_say_what_it_ran_on(tmp_path, run):
+def test_lookup_fails_when_the_run_does_not_say_what_it_ran_on(tmp_path, stand_in, run):
     """The branch, the repository and the creation time are what tell the pull
     request that started the run from another with the same head commit.
     Without them none is taken: a blank there must not read as "matches
     everything", nor as "no pull request"."""
-    proc, output, argv = _run_lookup(tmp_path, "run", run=run)
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run", run=run)
     assert proc.returncode != 0 and output == ""
     # What was answered, with a blank where each separator was: that character
     # itself would not show in a log.
@@ -620,8 +706,8 @@ def test_lookup_fails_when_the_run_does_not_say_what_it_ran_on(tmp_path, run):
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_lookup_fails_when_the_run_cannot_be_read(tmp_path):
-    proc, output, argv = _run_lookup(tmp_path, "!")
+def test_lookup_fails_when_the_run_cannot_be_read(tmp_path, stand_in):
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "!")
     assert proc.returncode != 0 and output == ""
     assert _said(proc) == [f"::error::could not read what run {RUN_ID} was"]
     assert "the query failed" in proc.stderr and argv == [RUN_ARGV]
@@ -629,16 +715,16 @@ def test_lookup_fails_when_the_run_cannot_be_read(tmp_path):
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("run_id", ["abc", "", "0", "0123", "-5", "1 2", "12; echo pwned"])
-def test_lookup_stops_at_a_run_id_that_is_not_a_number(tmp_path, run_id):
-    proc, output, argv = _run_lookup(tmp_path, "run", run_id=run_id)
+def test_lookup_stops_at_a_run_id_that_is_not_a_number(tmp_path, stand_in, run_id):
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run", run_id=run_id)
     assert proc.returncode != 0 and output == ""
     assert _said(proc) == ["::error::the run id is not a number"]
     assert argv == [] and "pwned" not in proc.stdout + proc.stderr   # it was passed to nothing
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_lookup_stops_at_a_head_that_is_not_a_commit_sha(tmp_path):
-    proc, output, argv = _run_lookup(tmp_path, "run", head_sha="abc; echo pwned")
+def test_lookup_stops_at_a_head_that_is_not_a_commit_sha(tmp_path, stand_in):
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run", head_sha="abc; echo pwned")
     assert proc.returncode != 0 and output == ""
     assert _said(proc) == ["::error::head sha is not a commit SHA"]
     assert argv == [] and "pwned" not in proc.stdout + proc.stderr   # it was passed to nothing
@@ -646,103 +732,197 @@ def test_lookup_stops_at_a_head_that_is_not_a_commit_sha(tmp_path):
 
 def _not_as_expected(row: str) -> str:
     """What the step says about a line of the listing it cannot read."""
-    fields = row.split(SEP) + [""] * 8
+    fields = row.split(SEP) + [""] * 9
     return "::error::a line of the listing's answer is not as expected: " + " ".join(
-        [fields[0], fields[1], fields[2], fields[6], fields[7]])
+        [fields[0], fields[1], fields[2], fields[3], fields[7], fields[8]])
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("row", [
-    _row("x", "OPEN", SHA),                             # not a number
-    _row("042", "OPEN", SHA),
-    _row(0, "OPEN", SHA),
-    _row(42, "open", SHA),                              # not one of the three the filter writes
-    _row(42, "LOCKED", SHA),
-    _row(42, "OPEN", "abc"),                            # not a commit SHA
-    _row(42, "OPEN", SHA[:-1]),
-    _row(42, "CLOSED", SHA),                            # closed, and no time given
-    _row(42, "MERGED", SHA, closed="yesterday"),
+    _row("x", "open", SHA),                            # not a number
+    _row("042", "open", SHA),
+    _row(0, "open", SHA),
+    _row(42, "OPEN", SHA),                             # not a state the API has
+    _row(42, "locked", SHA),
+    _row(42, "locked", SHA, closed=AFTER),             # … nor with a time of closing, as a closed one has
+    _row(42, "open", SHA, merged="yes"),               # open, and merged
+    _row(42, "open", SHA, merged=""),
+    _row(42, "closed", SHA, merged="maybe"),
+    _row(42, "closed", SHA, merged="maybe", closed=AFTER),   # … a flag that is neither, on a closed one as well
+    _row(42, "open", "abc"),                           # not a commit SHA
+    _row(42, "open", SHA[:-1]),
+    _row(42, "open", SHA, branch=""),                  # the branch is not named
+    _row(42, "closed", SHA),                           # closed, and no time given
+    _row(42, "closed", SHA, merged="yes", closed="yesterday"),
+    _row(42, "open", SHA, closed=AFTER),               # open, and a time of closing
     # When it was opened tells the pull request that started the run from one
     # opened after it. Asked of open and closed pull requests alike.
-    _row(42, "OPEN", SHA, opened=""),                   # no creation time
-    _row(42, "CLOSED", SHA, closed=AFTER, opened=""),
-    _row(42, "OPEN", SHA, opened="2026-11-26 12:00:00 GMT"),
-    _row(42, "CLOSED", SHA, closed=AFTER, opened="yesterday"),
-    "42" + SEP + "OPEN",                                # fields missing altogether
+    _row(42, "open", SHA, opened=""),                  # no creation time
+    _row(42, "closed", SHA, closed=AFTER, opened=""),
+    _row(42, "open", SHA, opened="2026-11-26 12:00:00 GMT"),
+    _row(42, "closed", SHA, closed=AFTER, opened="yesterday"),
+    # The owner and the name of the head repository: both, or neither.
+    _row(42, "open", SHA, repo="/fork"),
+    _row(42, "open", SHA, repo="someone/"),
+    "42" + SEP + "open",                               # fields missing altogether
 ])
-def test_lookup_fails_when_a_line_of_the_listing_is_not_as_expected(tmp_path, row):
+def test_lookup_fails_when_a_line_of_the_listing_is_not_as_expected(tmp_path, stand_in, row):
     """Each line is checked before it is counted. A shape the step does not
     know is neither "a pull request that does not match" nor "none found":
     either would skip a recommendation and leave a green run. A line that
     would match is not taken because of it."""
-    proc, output, argv = _run_lookup(tmp_path, "run,prs", prs=row + "\n" + _row(8, "OPEN", SHA))
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=row + "\n" + _row(8, "open", SHA))
     assert proc.returncode != 0 and output == ""
     assert _said(proc) == [_not_as_expected(row)]
     assert argv == [RUN_ARGV, LIST_ARGV]                # asked once
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-def test_lookup_fails_when_the_listing_fails(tmp_path):
+def test_lookup_fails_on_a_line_it_cannot_read_that_comes_after_the_one_that_would_match(tmp_path, stand_in):
+    """Read to the end, the listing. The pull request that would be taken comes
+    first and the line not understood after it: the step fails all the same.
+    Were that line passed over, the other would be taken for the one that
+    started the run, and written to."""
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=_row(42, "open", SHA) + "\n" + _row(8, "open", "abc"))
+    assert proc.returncode != 0 and output == ""
+    assert _said(proc) == [_not_as_expected(_row(8, "open", "abc"))]
+    assert argv == [RUN_ARGV, LIST_ARGV]
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_lookup_fails_when_the_listing_fails(tmp_path, stand_in):
     """A failed listing must not read as "no pull request": that would skip the
     recommendation and leave a green run. It is not asked again: the run fails
     where all can see, and can be run again."""
-    proc, output, argv = _run_lookup(tmp_path, "run,!")
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,!")
     assert proc.returncode != 0 and output == ""
     assert _said(proc) == ["::error::could not list the pull requests whose head is the branch the run was on"]
     assert "the query failed" in proc.stderr and argv == [RUN_ARGV, LIST_ARGV]
 
 
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_lookup_fails_on_an_answer_it_does_not_know(tmp_path, stand_in):
+    """The rule is asked what it found, and goes by the label of the answer.
+    An answer with a label it has no case for fails the step: passed over, with
+    no number and no word, the recommendation would be skipped and the run
+    stay green, with nothing to say why. No answer of the API brings such a
+    label about — the rule has the five — so one is put in its place here."""
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=_row(42, "open", SHA),
+                                     replace=("classify\nPR=\n", 'classify; found="bogus:1"\nPR=\n'))
+    assert proc.returncode != 0 and output == ""
+    assert _said(proc) == ["::error::unexpected answer: bogus:1"] and proc.stderr == ""
+    assert argv == [RUN_ARGV, LIST_ARGV]                # the run and the listing, each once
+
+
+def _as_the_api_lists(number, state, sha, repo, closed_at=None, created_at=OPENED, merged_at=None,
+                      branch="feature/x"):
+    """A pull request as the listing gives it."""
+    return {"number": number, "state": state, "merged_at": merged_at, "closed_at": closed_at,
+            "created_at": created_at, "head": {"sha": sha, "ref": branch, "repo": repo}}
+
+
+OF_THE_HEAD = {"owner": {"login": "someone"}, "name": "fork"}
+RUN_JSON = json.dumps({"id": int(RUN_ID), "head_sha": SHA, "head_branch": "feature/x", "event": "pull_request",
+                       "head_repository": {"full_name": "someone/fork", "owner": {"login": "someone"}},
+                       "created_at": CREATED})
+
+
+def _lines(prs: list[dict]) -> list[str]:
+    """What the listing's filter, run by jq, prints for these pull requests."""
+    out = subprocess.run([JQ, "-r", LIST_JQ], input=json.dumps(prs), capture_output=True, text=True, check=True)
+    return out.stdout.split("\n")[:-1]
+
+
 @pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
-def test_lookup_reads_through_the_jq_filters_it_passes_to_gh(tmp_path):
+def test_lookup_reads_through_the_jq_filters_it_passes_to_gh(tmp_path, stand_in):
     """The two jq filters as the workflow writes them, run by jq on the JSON the
     API answers. The listing's filter turns what the API says of a pull request
-    into the line the step reads: a merged one says MERGED, a closed one CLOSED;
-    fields the API leaves out come back as empty strings, each in its place.
-    A pull request whose head repository is not named is no candidate, open or
-    closed, and does not fail the lookup either. Nor is one opened after the
-    run was created."""
-    of_the_head = {"owner": {"login": "someone"}, "name": "fork"}
-    run_json = json.dumps({"id": int(RUN_ID), "head_sha": SHA, "head_branch": "feature/x", "event": "pull_request",
-                           "head_repository": {"full_name": "someone/fork", "owner": {"login": "someone"}},
-                           "created_at": CREATED})
-
-    def listed(number, state, sha, repo, closed_at=None, created_at=OPENED, merged_at=None):
-        """A pull request as the listing gives it."""
-        return {"number": number, "state": state, "merged_at": merged_at, "closed_at": closed_at,
-                "created_at": created_at, "head": {"sha": sha, "ref": "feature/x", "repo": repo}}
-
+    into the line the step reads — its state as the API gives it, and whether
+    it was merged — and a field the API leaves out comes back as an empty
+    string, in its place. Here: one merged before the run was created, one
+    closed before it, one on another branch, one opened after the run, and the
+    one that started it, which is taken."""
     prs = [
-        listed(7, "closed", OTHER, of_the_head, closed_at=AFTER),
-        listed(8, "open", SHA, None),
-        listed(9, "closed", OTHER, None, closed_at=AFTER),
-        listed(10, "closed", SHA, None, closed_at=AFTER, merged_at=AFTER),
-        listed(11, "open", SHA, of_the_head, created_at=LATER),
-        listed(42, "open", SHA, of_the_head),
+        _as_the_api_lists(5, "closed", OTHER, None, closed_at=BEFORE),                       # its fork is gone
+        _as_the_api_lists(6, "closed", OTHER, OF_THE_HEAD, closed_at=BEFORE, merged_at=BEFORE),
+        _as_the_api_lists(7, "open", OTHER, OF_THE_HEAD, branch="feature/y"),
+        _as_the_api_lists(11, "open", SHA, OF_THE_HEAD, created_at=LATER),
+        _as_the_api_lists(42, "open", SHA, OF_THE_HEAD),
     ]
     prs_json = json.dumps(prs)
-    lines = subprocess.run([JQ, "-r", LIST_JQ], input=prs_json, capture_output=True, text=True, check=True).stdout
-    assert lines.split("\n")[:-1] == [
-        _row(7, "CLOSED", OTHER, closed=AFTER),
-        _row(8, "OPEN", SHA, repo="/"),
-        _row(9, "CLOSED", OTHER, repo="/", closed=AFTER),
-        _row(10, "MERGED", SHA, repo="/", closed=AFTER),
-        _row(11, "OPEN", SHA, opened=LATER),
-        _row(42, "OPEN", SHA),
+    assert _lines(prs) == [
+        _row(5, "closed", OTHER, repo="/", closed=BEFORE),
+        _row(6, "closed", OTHER, merged="yes", closed=BEFORE),
+        _row(7, "open", OTHER, branch="feature/y"),
+        _row(11, "open", SHA, opened=LATER),
+        _row(42, "open", SHA),
     ]
-    proc, output, argv = _run_lookup(tmp_path, "json,json", run_json=run_json, prs_json=prs_json)
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "json,json", run_json=RUN_JSON, prs_json=prs_json)
     assert (proc.returncode, output) == (0, "number=42\n") and argv == [RUN_ARGV, LIST_ARGV]
     assert proc.stdout == ""
 
 
 @pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
-def test_lookup_fails_when_the_run_does_not_name_the_repository_of_its_head(tmp_path):
+def test_lookup_counts_what_the_api_says_of_the_pull_requests_that_were_open_when_the_run_was_created(tmp_path, stand_in):
+    """As above, where each of the others was open on that branch when the run
+    was created: one merged since, one closed since, one whose fork is gone
+    and which was pushed to since. Nothing tells which one started the run:
+    none is taken, and the one with the run's head commit is not written to."""
+    prs = [
+        _as_the_api_lists(8, "closed", SHA, OF_THE_HEAD, closed_at=AFTER, merged_at=AFTER),
+        _as_the_api_lists(9, "open", OTHER, None),
+        _as_the_api_lists(10, "closed", OTHER, None, closed_at=AFTER),
+        _as_the_api_lists(42, "open", SHA, OF_THE_HEAD),
+    ]
+    assert _lines(prs) == [
+        _row(8, "closed", SHA, merged="yes", closed=AFTER),
+        _row(9, "open", OTHER, repo="/"),
+        _row(10, "closed", OTHER, repo="/", closed=AFTER),
+        _row(42, "open", SHA),
+    ]
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "json,json", run_json=RUN_JSON, prs_json=json.dumps(prs))
+    assert (proc.returncode, output) == (0, NOT_FOUND) and argv == [RUN_ARGV, LIST_ARGV]
+    assert _said(proc) == [SEVERAL.format(all="8, #9, #10, #42", heads=" #8, #42")]
+
+
+@pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
+@pytest.mark.parametrize("change, line", [
+    ({"state": "locked"}, _row(8, "locked", OTHER)),                             # not a state the API documents
+    ({"head": {"sha": OTHER, "ref": None, "repo": OF_THE_HEAD}}, _row(8, "open", OTHER, branch="")),
+    ({"head": {"sha": OTHER, "ref": "feature/x", "repo": {"owner": {"login": "someone"}}}},
+     _row(8, "open", OTHER, repo="someone/")),                                    # the repository by its owner only
+    ({"head": {"sha": None, "ref": "feature/x", "repo": OF_THE_HEAD}}, _row(8, "open", "null")),
+    ({"state": "closed"}, _row(8, "closed", OTHER)),                             # closed, and no time given
+    ({"merged_at": AFTER}, _row(8, "open", OTHER, merged="yes")),                 # open, and merged
+    ({"closed_at": AFTER}, _row(8, "open", OTHER, closed=AFTER)),                 # open, and a time of closing
+    ({"created_at": None}, _row(8, "open", OTHER, opened="")),                    # no time of opening
+])
+def test_lookup_fails_on_what_the_listing_says_of_a_pull_request_that_is_not_as_expected(tmp_path, stand_in, change, line):
+    """Through the filter the workflow passes to gh: what the API says of a
+    pull request that the step does not know fails the step. The pull request
+    in question was open on the branch when the run was created — it may be
+    the one that started the run. Passed over as one that does not match, the
+    other, with the run's head commit, would be the one left, and the write
+    job would be sent to it."""
+    other = _as_the_api_lists(8, "open", OTHER, OF_THE_HEAD)
+    other.update(change)
+    assert _lines([other]) == [line]                 # what the filter makes of it, field by field
+    prs_json = json.dumps([_as_the_api_lists(42, "open", SHA, OF_THE_HEAD), other])
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "json,json", run_json=RUN_JSON, prs_json=prs_json)
+    assert proc.returncode != 0 and output == ""
+    assert _said(proc) == [_not_as_expected(line)]
+    assert argv == [RUN_ARGV, LIST_ARGV]
+
+
+@pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
+def test_lookup_fails_when_the_run_does_not_name_the_repository_of_its_head(tmp_path, stand_in):
     """The one empty field that is not allowed: with the repository of the
     head unknown, every pull request with the head commit would pass for a
     candidate. Read as a tab-separated line, the creation time shifted into
     its place and the run failed for that instead; it fails for this."""
     run_json = json.dumps({"id": int(RUN_ID), "head_sha": SHA, "head_branch": "feature/x", "event": "pull_request",
                            "head_repository": None, "created_at": CREATED})
-    proc, output, argv = _run_lookup(tmp_path, "json", run_json=run_json)
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "json", run_json=run_json)
     assert proc.returncode != 0 and output == "" and argv == [RUN_ARGV]
     assert _said(proc) == [f"::error::run {RUN_ID} does not say what it ran on; "
                            f"the API answered: {_run_row(repo='').replace(SEP, ' ')}"]

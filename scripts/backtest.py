@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Backtest: for historical PRs, recommend reviewers from the data that was
-there when each PR was opened, then compare with who actually reviewed.
+"""Backtest: for historical PRs, recommend reviewers and compare with who
+actually reviewed them.
 
   python scripts/backtest.py --owner apache --name tsfile \
       --repo /path/to/repos/tsfile --max-prs 50 [--before 2026-11-25T00:00:00Z]
@@ -14,11 +14,27 @@ The clone must be up to date: history is read at each PR's creation time, so
 a clone older than a PR starves it of history. PRs newer than the clone's HEAD
 are skipped and counted.
 
-Scoring is the action's with three differences: the workload signal (pending
-reviews at that moment) is not reconstructed; the module map and the
-dependency graph are read from the clone's HEAD, not from the commit the PR
-was proposed against; and the history of every PR is read from the clone's
-default branch, those proposed against another branch included.
+The commit history and the review records are cut off at the moment each PR
+was opened, by timestamps. Four things are not as of that moment, and each
+makes the numbers look a little better than the action would do:
+
+* a PR is scored on the files it has once merged, not on those it had when it
+  was opened, and the reviews of the other PRs are filed under those final
+  files as well;
+* the PRs those reviews come from are the merged ones, picked as such after
+  the event, so that some were still open at the moment in question;
+* the map from commit authors to GitHub accounts is built once for the whole
+  sample, from commits up to the newest PR in it (the action builds it up to
+  the PR's own creation time);
+* the sample holds only PRs that were merged and were reviewed by someone
+  other than their author, which was not known when they were opened.
+
+Scoring is the action's with four differences: the map from commit authors to
+GitHub accounts is the one of the whole sample, as said; the workload signal
+(pending reviews at that moment) is not reconstructed; the module map and the
+dependency graph are read from the clone's HEAD, not from the commit the PR was
+proposed against; and the history of every PR is read from the clone's default
+branch, those proposed against another branch included.
 
 What goes by dates has one limit: a commit that reached the base branch by a
 merge, and was not rewritten on the way, counts from the day it was written,

@@ -81,6 +81,11 @@ class FakeGitHub:
         self.on_files = None
         # Called before each page of the reviews of the pull request is read, for the same purpose.
         self.on_reviews = None
+        # Called before the commits of a branch are listed by name (`sha=`), one
+        # per page: how the tip of the branch the pull request targets is read.
+        # Not for the listing with a window that the identity scan makes, which
+        # asks by a commit's SHA as well.
+        self.on_tip = None
         # failure scripts
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
@@ -233,6 +238,8 @@ class FakeGitHub:
         return 200, {"requested_reviewers": self._listed_reviewers()}, ""
 
     def _commits(self, m, parsed, query, body):
+        if self.on_tip and query.get("sha") and query.get("per_page") == ["1"]:
+            self.on_tip()
         if query.get("sha"):
             ref = query["sha"][0]
             if ref not in self.commits_by_ref:
