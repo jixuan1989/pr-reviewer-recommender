@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Leak-free backtest: for historical PRs, recommend reviewers from the data
-that existed when each PR was opened, then compare with who actually reviewed.
+"""Backtest: for historical PRs, recommend reviewers from the data that was
+there when each PR was opened, then compare with who actually reviewed.
 
   python scripts/backtest.py --owner apache --name tsfile \
       --repo /path/to/repos/tsfile --max-prs 50 [--before 2026-11-25T00:00:00Z]
@@ -14,10 +14,15 @@ The clone must be up to date: history is read at each PR's creation time, so
 a clone older than a PR starves it of history. PRs newer than the clone's HEAD
 are skipped and counted.
 
-Scoring is the action's with two differences: the workload signal (pending
-reviews at that moment) is not reconstructed, and the module map and the
+Scoring is the action's with three differences: the workload signal (pending
+reviews at that moment) is not reconstructed; the module map and the
 dependency graph are read from the clone's HEAD, not from the commit the PR
-was proposed against.
+was proposed against; and the history of every PR is read from the clone's
+default branch, those proposed against another branch included.
+
+What goes by dates has one limit: a commit that reached the base branch by a
+merge, and was not rewritten on the way, counts from the day it was written,
+which is before the day it became visible in that branch.
 
 A PR for which nobody can be recommended counts as a miss.
 """

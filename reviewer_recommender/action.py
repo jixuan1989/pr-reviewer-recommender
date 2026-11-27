@@ -5,6 +5,7 @@ Environment (set by the composite action, see action.yml):
   GITHUB_REPOSITORY   owner/name of the base repository
   PR_NUMBER           number of the pull request
   GITHUB_TOKEN        token with pull-requests: write
+  BASE_REF            the branch whose commit is on disk
   TOP_N, WINDOW_DAYS  optional overrides
   REQUEST_REVIEWERS   "false" -> comment only (default: also request reviewers)
   DRY_RUN             "true"  -> print everything, write nothing
@@ -19,19 +20,27 @@ are marked ready for review.
 
 When the branch on disk is not the one the PR targets — a PR against a release
 branch, under `workflow_run` — the comment says so: the modules and the history
-are then those of the branch on disk.
+are then those of the branch on disk. Not so under `pull_request` and
+`pull_request_target`, where that commit is the base commit as the event had
+it: a PR that targets another branch by the time the action runs was made to
+since — while the run waited, or before a re-run — and the reviewers are
+chosen for a diff it no longer has. The comment is posted all the same and
+says which branch was read, but no review is requested on such a run: a
+request cannot be taken back, and it holds a place.
 
 The pull request is read as it is when the action runs, not as it was when the
 run started: one whose job waited behind another finds it closed, and leaves
 it alone. It is read again after each reading of its files — and after it is
 known who has submitted a review on it — right before the first write, as all
-that takes a while: closed or a draft again by then, it is left alone; with a
-new head, or against another branch, the files of that head are read instead.
-The same when nothing came of a reading: a pull request with no changed files,
-or with nobody to recommend, is left alone only once it is known to be open
-still. Its files are read at most five times over: should it change under each
-of the five readings, nothing is written and the run fails: no run is sure to
-come for the last change.
+that takes a while. Closed or a draft again by then, it is left alone. Its
+files are read again when it got a new head, was made to target another
+branch, or the tip of the branch it targets moved on — the files GitHub lists
+are those of its diff against that branch — and the files read last are the
+ones scored. The same when nothing came of a reading: a pull request with no
+changed files, or with nobody to recommend, is left alone only once it is
+known to be open still. Its files are read at most five times over: should
+its head or its base change under each of the five readings, nothing is
+written and the run fails: no run is sure to come for the last change.
 
 Modes:
   dry-run                  print the comment and who would be requested
@@ -39,15 +48,19 @@ Modes:
   default                  comment + one review request per recommended reviewer
 
 Reviewers are requested *before* the comment is rendered, and the comment
-reports what actually happened; it never claims a request that failed. Each
-reviewer is asked once per pull request, and no more than `top-n` are asked
-in all: who is on the list of the pull request already, who has reviewed it,
-and who this action asked before are passed over. Whom it asked before is
-read from the action's own comment (RECORD). A request that is not known to
-have landed is not claimed either, but holds a place all the same, on the
-RECORD as unconfirmed: it may have reached the person. A later run finds them
-on the list of requested reviewers or among the reviewers — then it did, and
-the place stays theirs — or finds neither, and nothing is held for them.
+reports what actually happened; it never claims a request that failed, nor
+one that is not known to have landed. Each reviewer is asked once per pull
+request, and no more than `top-n` are asked in all: who is on the list of the
+pull request already, who has reviewed it, and who this action asked before
+are passed over. Who is on the list goes by two readings of the pull request,
+the one before its files were read and the last: GitHub takes a reviewer off
+the list when they submit a review, so one who did in between is on the last
+no longer, and not among the reviews listed before they did. Whom it asked
+before is read from the action's own comment (RECORD). A request that could
+not be confirmed holds a place all the same, on the RECORD as unconfirmed: it
+may have reached the person. A later run finds them on the list of requested
+reviewers or among the reviewers — then it did, and the place stays theirs —
+or finds neither, and nothing is held for them.
 
 The comment is the action's own or it is not touched. With GITHUB_TOKEN every
 workflow of a repository writes as the same account, and that account may
@@ -62,10 +75,14 @@ new comment, and a POST whose answer was lost is looked for before it is
 repeated. A review request is not repeated blind either: after a failure that
 leaves it open whether it landed, the list of requested reviewers is read
 first; should that list not be readable, the run fails before anything is
-claimed. When a run fails after it asked for reviewers, the log names them and
-those whose request it could not confirm, and says whether the comment that
-keeps the record is known not to be up: where it is not up, the next run has
-only the pull request's list of requested reviewers to go by.
+claimed. A refusal is the API's answer, and is raised at once where no try
+before it may have landed. After one that may have, it settles nothing about
+that try: the list is read then too, and where the request is not on it, it
+is one not known to have landed, and the refusal is said in a note. When a
+run fails after it asked for reviewers, the log names them and those whose
+request it could not confirm, and says whether the comment that keeps the
+record is known not to be up: where it is not up, the next run has only the
+pull request's list of requested reviewers to go by.
 """
 from __future__ import annotations
 
@@ -107,6 +124,10 @@ MARKER = "## 🤖 Suggested reviewers"
 OLD_MARKERS = ("## 🤖 Reviewer 推荐",)
 HISTORY_PRS = 100   # most recent merged PRs used as the review corpus
 READS = 5           # how often the files of a pull request are read at most: it can get a new head while they are read
+# The events on which a workflow checks out the base commit of the pull request as
+# the event had it (action.yml and both example workflows), and on a re-run as on
+# the first run: what is on disk is a commit of that branch, maybe an old one.
+PR_EVENTS = ("pull_request", "pull_request_target")
 
 # The last line of the comment. GitHub does not show it. It is what tells the
 # comment of this action from any other, and it keeps what no API keeps: whom
@@ -139,6 +160,7 @@ class Requests:
     budget: int = 0        # how many reviewers this action asks on the pull request in all
     record: list[str] = field(default_factory=list)        # whose places these are, this run done
     unresolved: list[str] = field(default_factory=list)    # those of `record` whose request is not known to have landed
+    held: str = ""        # said in place of all the above: no review was requested, and why
 
 
 def main() -> int:
@@ -263,7 +285,8 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
             return 0
         pushed = now["head"] != pr["head"]           # other files may be the pull request's now
         retargeted = now["baseRef"] != pr["baseRef"]  # against another branch: another diff
-        if not pushed and not retargeted:
+        advanced = now["baseTip"] != pr["baseTip"]    # the base branch moved: so may the merge base have
+        if not pushed and not retargeted and not advanced:
             break
         if attempt == READS - 1:
             # Not passed over with a green run: no run is sure to come for the
@@ -275,9 +298,13 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         if pushed:
             print(f"note: PR #{pr_number} got a new head while it was being read ({pr['head'][:12]} -> "
                   f"{now['head'][:12]}): reading that one instead")
-        else:
+        elif retargeted:
             print(f"note: PR #{pr_number} was made to target {now['baseRef']} instead of {pr['baseRef']} "
                   "while it was being read: reading it again")
+        else:
+            print(f"note: PR #{pr_number}: the tip of its base branch moved while it was being read "
+                  f"({pr['baseTip'][:12]} -> {now['baseTip'][:12]}): the diff may be another one now, "
+                  "reading it again")
         pr = now
 
     if not files:
@@ -297,8 +324,31 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
     if other:
         print(f"note: the pull request targets {other} and {read} is what is on disk: "
               "the modules and the history are those of the latter")
-    outcome = _request_reviewers(owner, name, pr_number, top, now, reviewed, asked_before, unresolved, request,
-                                 dry_run, budget=cfg.effective_top_n())
+    # Under pull_request and pull_request_target the commit on disk is that of
+    # the base branch as the event had it. So where the branch on disk is not
+    # the one the pull request targets now, it was made to target another
+    # branch since — while the run waited, or before a re-run. It is then scored
+    # against a branch it no longer targets: the people chosen are not those a
+    # run on the new one would choose, a request cannot be taken back, and it
+    # holds a place. So on such a run no review is requested; the comment is
+    # posted, and says which branch was read. It goes by the branch the workflow
+    # says is on disk (BASE_REF). Under workflow_run the other branch is the
+    # usual case — only the default branch may be checked out there — and the
+    # comment says so and requests all the same.
+    held = ""
+    if request and other and os.environ.get("GITHUB_EVENT_NAME", "").strip() in PR_EVENTS:
+        held = (f"No review was requested on this run: the reviewers above were chosen for `{read}`, and the pull "
+                f"request targets `{other}` (see the note above). Add them in the Reviewers box if they fit the "
+                "change.")
+    # Who is on the list of requested reviewers: as of the reading before the
+    # files were read, and as of the last. GitHub takes a reviewer off that list
+    # when they submit a review. One who submitted between the listing of the
+    # reviews and the last reading is on neither: not among the reviewers read
+    # before they submitted, and no longer on the list read after. The earlier
+    # reading has them.
+    outcome = _request_reviewers(owner, name, pr_number, top, now, reviewed, asked_before, unresolved,
+                                 request and not held, dry_run, budget=cfg.effective_top_n(), held=held,
+                                 listed=pr["reviewers"])
     body = _render(top, modules, cfg, outcome, ident, read_from=(read, other) if other else None)
     print(f"--- comment ---\n{body}\n---------------")
     if dry_run:
@@ -381,8 +431,9 @@ def _hint(err: GhError) -> str:
 # ---------- pull request ----------
 
 def _pr_info(owner: str, name: str, pr_number: int) -> dict:
-    """state, author, createdAt, draft, changedFiles, the branch targeted, its
-    head commit and the reviewers requested."""
+    """state, author, createdAt, draft, changedFiles, the branch targeted, the
+    commit that branch is at (`baseTip`), the head commit and the reviewers
+    requested."""
     data = gh_json([
         "api", f"repos/{owner}/{name}/pulls/{pr_number}", "--jq",
         "{state: .state, author: .user.login, authorType: .user.type, createdAt: .created_at,"
@@ -395,18 +446,52 @@ def _pr_info(owner: str, name: str, pr_number: int) -> dict:
         # be told from the one it is when written to.
         raise GhError(["api", f"repos/{owner}/{name}/pulls/{pr_number}"],
                       f"the head commit of pull request {pr_number} came back as {head!r}, not a commit SHA")
+    state = (data.get("state") or "").strip().lower()
+    base_ref = (data.get("baseRef") or "").strip()
+    # The tip of the branch targeted, of an open pull request only: the branch
+    # of a closed one may be gone, and nothing is written for it. The files
+    # GitHub lists are those of the pull request's merge into that commit, so
+    # they change when it moves — a pull request whose parent was merged is
+    # another diff — while its head and the branch's name stay as they were.
+    # The answer above does not tell where the branch is at: its `base.sha`
+    # is not the tip (on GitHub, 2026-11, it was the merge base for most of
+    # the open pull requests looked at).
+    tip = _base_tip(owner, name, base_ref) if state == "open" else ""
     reviewers = {r.lower() for r in data.get("reviewers") or [] if r}
     return {
-        "state": (data.get("state") or "").strip().lower(),
+        "state": state,
         "author": (data.get("author") or "").lower(),
         "authorType": data.get("authorType"),
         "createdAt": data["createdAt"],
         "draft": bool(data.get("draft")),
         "changedFiles": data.get("changedFiles") or 0,
-        "baseRef": (data.get("baseRef") or "").strip(),
+        "baseRef": base_ref,
+        "baseTip": tip,
         "head": head,
         "reviewers": reviewers,
     }
+
+
+def _base_tip(owner: str, name: str, base_ref: str) -> str:
+    """The commit the branch `base_ref` is at."""
+    args = ["api", "-X", "GET", f"repos/{owner}/{name}/commits",
+            "-f", f"sha={base_ref}", "-f", "per_page=1", "--jq", "[.[0].sha]"]
+    try:
+        data = gh_json(args)
+    except GhError as e:
+        if e.status == 404:
+            # Not left to be read as a token that may not: the name comes off
+            # the pull request, so what is not there is the branch. It may
+            # have been deleted since, and nothing can be merged into it.
+            raise GhError(args, f"the branch {base_ref!r} of {owner}/{name}, which the pull request targets, "
+                                "is not there (GitHub says 404)") from None
+        raise
+    tip = (str(data[0]) if isinstance(data, list) and data else str(data or "")).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", tip):
+        # Not gone by: without it a move of the branch would not be seen.
+        raise GhError(args, f"the tip of branch {base_ref!r} of {owner}/{name} came back as {tip!r}, "
+                            "not a commit SHA")
+    return tip
 
 
 def _why_not(pr: dict, owner: str, name: str, pr_number: int) -> str:
@@ -429,20 +514,23 @@ def _why_not(pr: dict, owner: str, name: str, pr_number: int) -> str:
 def _request_reviewers(
     owner: str, name: str, pr_number: int, top: list[Candidate], pr: dict,
     reviewed: set[str], asked_before: list[str], unresolved: list[str], enabled: bool, dry_run: bool, budget: int,
+    held: str = "", listed: tuple[str, ...] | set[str] = (),
 ) -> Requests:
     """Ask each of `top` in turn, passing over whoever:
 
+    * has submitted a review on it — GitHub takes a reviewer off the list of
+      requested reviewers when they do, so the list alone would have them asked
+      again on the next push;
     * is on the list of the pull request already, whoever put them there;
-    * has submitted a review on it — GitHub takes a reviewer off that list when
-      they do, so the list alone would have them asked again on the next push;
     * this action asked on an earlier run, even if the request has since been
       removed;
     * would take the places this action holds on the pull request past
       `budget`: one notification each, and so many in all.
 
-    `pr` is the pull request as read last, so that the list is the current one.
+    `pr` is the pull request as read last, so that its list is the current one.
     Who holds a place is kept in one place, `record`: those asked before and
-    those asked now count alike towards `budget`.
+    those asked now count alike towards `budget`. `held`, when not empty, is
+    why nobody is asked on this run, and all that the comment says of it.
 
     `unresolved` are those an earlier run asked for and could not confirm.
     What became of the request is read off the pull request, on a run that
@@ -452,14 +540,27 @@ def _request_reviewers(
     any other candidate — the request may have landed and been taken off since
     without a review; nothing tells.
 
+    `listed` is who was on that list at an earlier reading of the pull
+    request, before the files were read; the reviews were listed in between.
+    GitHub takes a reviewer off the list when they submit a review, so one who
+    did in that time is on the list no more and not among the reviews read
+    before they did. Gone by the list as read last, the place of a request
+    this action could not confirm would be given away, though it landed and
+    the review was what came of it; and one whose request was taken off in
+    that time, by hand, would be asked for again. So "on the list" goes by
+    both readings.
+
     A request this run cannot confirm holds a place as well (`unconfirmed`),
     though it is not claimed as made: GitHub may have made it and only the
     answer gone astray, and one more asked in that place would be past
-    `budget`. A refusal is an answer: it holds none.
+    `budget`. A refusal is an answer: it holds none — unless a try before it
+    was left open whether it landed, and then the request is one not known to
+    have landed, like any other.
     """
-    out = Requests(enabled=enabled, dry_run=dry_run, budget=budget, record=list(asked_before))
+    on_list = pr["reviewers"] | set(listed)
+    out = Requests(enabled=enabled, dry_run=dry_run, budget=budget, record=list(asked_before), held=held)
     for login in unresolved:
-        if login in pr["reviewers"] or login in reviewed:
+        if login in on_list or login in reviewed:
             out.record.append(login)   # it landed after all
         else:
             print(f"note: an earlier run could not confirm a review request for @{login}; they are neither on the "
@@ -468,10 +569,10 @@ def _request_reviewers(
         return out
     for c in top:
         login = c.key.lower()
-        if login in pr["reviewers"]:
-            out.already.append(login)
-        elif login in reviewed:
+        if login in reviewed:
             out.reviewed.append(login)
+        elif login in on_list:
+            out.already.append(login)
         elif login in out.record:
             out.asked_before.append(login)
         elif len(out.record) >= budget:
@@ -505,8 +606,8 @@ def _request_reviewers(
 
 
 class _Unsure(RuntimeError):
-    """Whether a review request landed is not known: the answer did not
-    arrive, and the list of requested reviewers could not be read to tell."""
+    """Whether a review request landed is not known: no try was confirmed,
+    and the list of requested reviewers could not be read to tell."""
 
 
 class _Unposted(GhError):
@@ -518,6 +619,58 @@ class _Unposted(GhError):
         super().__init__(args, refused.stderr, refused.status)
 
 
+def _write_once(send, find, what: str, attempts: int = 3) -> tuple[bool, object]:
+    """Carry out one write, and not twice over a lost answer. Returns whether
+    GitHub confirmed it, and what `send()` returned then or `find()` otherwise.
+
+    GitHub may carry a write out and only the answer get lost; carried out
+    again, it may be one too many — a person told twice, a second comment. So
+    after every failure that leaves it open whether it landed — the answer
+    never arrived, or GitHub said "later", on the last attempt as well —
+    `find()` is asked whether it is up, and raises when that cannot be told.
+    Up, the write is taken as done. Not up, it is sent again, and after the
+    last attempt the failure is raised all the same: the caller keeps a place
+    for what may have landed. Should `find()` fail with a `GhError` — it cannot
+    be told — the failure of the write is raised instead, not that of
+    `find()`: it says what may have landed, and the caller says what is to be
+    done about it.
+
+    A refusal is an answer: it is raised at once when no try before it may
+    have landed. After one that may have, it settles nothing about that try —
+    the request may have been carried out, and a second one refused for want
+    of a right that was there a moment ago, or gone since. So `find()` is
+    asked then too, and where the write is not up, the failure that left it
+    open is the one raised, and the refusal is said in a note.
+    """
+    unsure = None      # the failure of a try that may have landed all the same
+    for attempt in range(attempts):
+        try:
+            return True, send()
+        except GhError as e:
+            refused = not is_transient(e)
+            if refused and unsure is None:
+                raise
+            if refused:
+                print(f"note: {what} was sent again after an answer that did not confirm the try before, "
+                      f"and was refused this time ({_reason(e)})")
+            else:
+                unsure = e
+        try:
+            found = find()
+        except GhError:
+            # Whether it is up cannot be told. What is raised is the failure of
+            # the write itself, which left that open — not this one: taken for
+            # the write's, a refusal to tell would pass for a refusal to carry
+            # it out, and what may be up would be said to be known not to be.
+            raise unsure from None
+        if found:
+            return False, found
+        if refused or attempt == attempts - 1:
+            raise unsure
+        time.sleep(2 * (attempt + 1))
+    raise AssertionError("unreachable")   # the loop returns or raises on its last attempt
+
+
 def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3) -> None:
     """Request a review from one reviewer, once.
 
@@ -526,40 +679,32 @@ def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3) -
     "... is not an array". Asking one at a time keeps a single non-requestable
     reviewer from voiding the rest.
 
-    A request is not repeated blind, no more than a comment is. GitHub may have
-    made it and only the answer got lost; asked again, the person would be
-    told once more. So after every failure that leaves it open whether it
-    landed — the answer never arrived, or GitHub said "later", on the last
-    attempt as well — the list of requested reviewers is read: on it, the
-    request is taken as made; not on it, it is sent again, and after the last
-    attempt the error is raised all the same. The caller then keeps the place
-    it would have taken, as one it could not confirm. A refusal is an answer:
-    it is not looked into and not repeated. One thing the list cannot tell:
-    somebody who has reviewed in the meantime is off it, and is asked again.
-    Can the list not be read at such a moment, `_Unsure` is raised and nothing
+    The request is not repeated blind, no more than a comment is
+    (`_write_once`): the list of requested reviewers is read to tell whether
+    it landed. On it, the request is taken as made, and the note that says so
+    covers an answer that never came, one that said "later", and the refusal
+    of a try sent after either, which has a note of its own. One thing the
+    list cannot tell: somebody who has reviewed in the meantime is off it, so
+    the request is held as one not known to have landed — the comment then
+    asks for them by hand for nothing; the next run finds their review. Can
+    the list not be read at such a moment, `_Unsure` is raised and nothing
     further is written in this run.
     """
     endpoint = f"repos/{owner}/{name}/pulls/{pr_number}/requested_reviewers"
-    for attempt in range(attempts):
+
+    def find():
         try:
-            gh_api(["api", "-X", "POST", endpoint, "-f", f"reviewers[]={login}"], retries=1)
-            return
-        except GhError as e:
-            if not is_transient(e):
-                raise
-            try:
-                listed = login in _requested(owner, name, pr_number)
-            except GhError as listing:
-                raise _Unsure("it is not known whether the request landed, and the list of requested "
-                              f"reviewers could not be read to tell ({_reason(listing)})") from None
-            if listed:
-                # True of an answer that never came and of one that said "later".
-                print(f"note: the answer to the review request for @{login} did not confirm it; "
-                      "GitHub lists them as requested")
-                return
-            if attempt == attempts - 1:
-                raise
-            time.sleep(2 * (attempt + 1))
+            return login in _requested(owner, name, pr_number)
+        except GhError as listing:
+            raise _Unsure("it is not known whether the request landed, and the list of requested "
+                          f"reviewers could not be read to tell ({_reason(listing)})") from None
+
+    confirmed, _ = _write_once(
+        lambda: gh_api(["api", "-X", "POST", endpoint, "-f", f"reviewers[]={login}"], retries=1),
+        find, f"the review request for @{login}", attempts)
+    if not confirmed:
+        print(f"note: the answer to the review request for @{login} did not confirm it; "
+              "GitHub lists them as requested")
 
 
 def _requested(owner: str, name: str, pr_number: int) -> set[str]:
@@ -712,10 +857,20 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
             mine = earlier[i]
             edit = ["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{mine.id}",
                     "-F", f"body=@{path}"]
+
+            def landed(mine=mine):            # the comment as it stands now, where it is this run's text
+                try:
+                    ours = _our_comments(owner, name, pr_number)
+                except GhError:
+                    print(f"error: could not list the comments to tell whether the edit of recommendation comment "
+                          f"{mine.id} landed", file=sys.stderr)
+                    raise                     # `_write_once` raises the failure of the edit instead
+                found = [c.id for c in ours if c.id == mine.id and c.body == body]
+                return found[0] if found else None
+
             try:
-                # Repeated by gh_api when the answer is lost, which changes nothing:
-                # an edit sets the text.
-                gh_api(edit)
+                confirmed, _ = _write_once(lambda: gh_api(edit, retries=1), landed,
+                                           f"the edit of recommendation comment {mine.id}")
             except GhError as e:
                 if e.status == 404:
                     print(f"note: recommendation comment {mine.id} is gone since it was listed")
@@ -725,9 +880,11 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
                     # edit of one of the others, would make it two if it did; the
                     # next run edits this one instead.
                     raise
-                # Refused: this run has no comment up.
+                # Refused, and no try before it may have landed: this run has
+                # no comment up.
                 raise _Unposted(edit, e) from None
-            print(f"updated recommendation comment {mine.id} in place")
+            print(f"updated recommendation comment {mine.id} in place"
+                  + ("" if confirmed else " (the answer to the request did not confirm it)"))
             for old in earlier[:i]:
                 _take_out(owner, name, old.id)
             return
@@ -742,39 +899,34 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
 def _create_comment(owner: str, name: str, pr_number: int, path: str, body: str, attempts: int = 3) -> int:
     """POST the comment from the file at `path`; its id.
 
-    A POST is not repeated blind: GitHub may have created the comment and only
-    the answer got lost, and a second one would leave two. So after every
-    failure that leaves it open whether it landed — the answer never arrived,
-    or GitHub said "later", on the last attempt as well — the comments are
-    listed again, and one of this action's with exactly this body is taken as
-    the comment of this run. A refusal is an answer: it is not looked into and
-    not repeated, and it raises `_Unposted`.
+    A POST is not repeated blind (`_write_once`): after every failure that
+    leaves it open whether it landed, the comments are listed again, and one
+    of this action's with exactly this body is taken as the comment of this
+    run. A refusal is an answer: it raises `_Unposted` — known not to be up —
+    where no try before it may have landed; and where one may have, the run
+    fails on that try's failure instead, which claims nothing either way.
     """
-    endpoint = f"repos/{owner}/{name}/issues/{pr_number}/comments"
-    post = ["api", "-X", "POST", endpoint, "-F", f"body=@{path}"]
-    out = None
-    for attempt in range(attempts):
+    post = ["api", "-X", "POST", f"repos/{owner}/{name}/issues/{pr_number}/comments", "-F", f"body=@{path}"]
+
+    def landed():
         try:
-            out = gh_json(post, retries=1)
-            break
-        except GhError as e:
-            if not is_transient(e):
-                raise _Unposted(post, e) from None
-            try:
-                landed = [c.id for c in _our_comments(owner, name, pr_number) if c.body == body]
-            except GhError as listing:
-                # Not known whether it landed: sent again, it might be two.
-                print(f"error: could not list the comments to tell whether the last try landed "
-                      f"({_reason(listing)})", file=sys.stderr)
-                raise e from None
-            if landed:
-                print(f"posted recommendation comment {landed[-1]} (the answer to the request did not confirm it)")
-                return landed[-1]
-            if attempt == attempts - 1:
-                raise
-            time.sleep(2 * (attempt + 1))
-    print(f"posted recommendation comment {out['id']}")
-    return int(out["id"])
+            ours = [c.id for c in _our_comments(owner, name, pr_number) if c.body == body]
+        except GhError as listing:
+            # Not known whether it landed: sent again, it might be two.
+            print(f"error: could not list the comments to tell whether the last try landed "
+                  f"({_reason(listing)})", file=sys.stderr)
+            raise                     # `_write_once` raises the failure of the try instead
+        return ours[-1] if ours else None
+
+    try:
+        confirmed, comment_id = _write_once(lambda: int(gh_json(post, retries=1)["id"]), landed, "the comment")
+    except GhError as e:
+        if not is_transient(e):
+            raise _Unposted(post, e) from None     # refused, and no try before it may have landed
+        raise
+    print(f"posted recommendation comment {comment_id}"
+          + ("" if confirmed else " (the answer to the request did not confirm it)"))
+    return int(comment_id)
 
 
 def _take_out(owner: str, name: str, comment_id: int) -> None:
@@ -882,7 +1034,9 @@ def _why(c: Candidate) -> str:
 def _footer(outcome: Requests, show) -> list[str]:
     at = lambda logins: _join(f"@{show(x)}" for x in logins)  # noqa: E731
     if not outcome.enabled:
-        return ["No review was requested (`request-reviewers: false`)."]
+        # With a reason of the run's own (see `held`), nothing of who was passed
+        # over: nobody was up to be asked.
+        return [outcome.held or "No review was requested (`request-reviewers: false`)."]
     parts = []
     if outcome.requested:
         parts.append(("Would request reviews from" if outcome.dry_run else "Reviews requested from")

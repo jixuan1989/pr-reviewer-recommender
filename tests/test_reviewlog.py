@@ -263,13 +263,13 @@ def test_env_flags_accept_the_usual_spellings(monkeypatch):
 # ---------- what the comment says ----------
 
 def _outcome(enabled=True, dry_run=False, requested=(), already=(), reviewed=(), asked_before=(), capped=(),
-             failed=(), unconfirmed=(), budget=3, record=None):
+             failed=(), unconfirmed=(), budget=3, record=None, held=""):
     """`record` is whose places the comment will say are taken, this run done;
     `requested` and `unconfirmed` when left out."""
     return action.Requests(
         enabled, dry_run, requested=list(requested), already=list(already), reviewed=list(reviewed),
         asked_before=list(asked_before), capped=list(capped), failed=list(failed),
-        unconfirmed=list(unconfirmed), budget=budget,
+        unconfirmed=list(unconfirmed), budget=budget, held=held,
         record=(list(requested) + [login for login, _ in unconfirmed]) if record is None else list(record),
         unresolved=[login for login, _ in unconfirmed])
 
@@ -304,6 +304,11 @@ def test_comment_reports_review_requests_as_they_happened():
         "Not asked, as this action asks at most 2 reviewers per pull request: @carol."]
     assert foot(_outcome(enabled=False, requested=["alice"])) == [
         "No review was requested (`request-reviewers: false`)."]
+    # A run that asks nobody for a reason of its own says that, and nothing of
+    # who was passed over: nobody was up to be asked.
+    held = ("No review was requested on this run: the reviewers above were chosen for `main`, and the pull request "
+            "targets `release/2.0` (see the note above). Add them in the Reviewers box if they fit the change.")
+    assert foot(_outcome(enabled=False, already=["alice"], capped=["bob"], budget=2, held=held)) == [held]
     assert foot(_outcome(dry_run=True, requested=["alice", "bob"], already=["carol"])) == [
         "Would request reviews from @alice and @bob. Already requested: @carol."]
     assert foot(_outcome(dry_run=True)) == []
@@ -343,9 +348,11 @@ def test_the_record_is_read_from_the_last_line_and_nowhere_else():
                          f"{head} alice bob {tail}",
                          f"{head} alice {tail} and more",
                          f"{head} @alice {tail}",
-                         f"{head} alice {apart} {tail}",                     # said to be apart, and nobody is
-                         f"{head} alice {apart} bob, {tail}",
-                         f"{head} alice {apart} bob {apart} carol {tail}",
+                         f"{head} alice{apart} {tail}",                      # said to be apart, and nobody is
+                         f"{head} alice{apart} bob, {tail}",                 # not a list of logins after it
+                         f"{head} alice{apart} @bob {tail}",
+                         f"{head} alice{apart} bob {apart} carol {tail}",    # apart twice
+                         f"{head} alice{apart} not a login {tail}",          # changed by hand
                          f"{head} alice ; unconfirmed: bob {tail}",         # the word apart is not theirs
                          "<!-- some other workflow's line -->",
                          "<!-- pr-reviewer-recommender requested: alice --x>",

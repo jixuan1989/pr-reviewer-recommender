@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -29,7 +30,8 @@ from reviewer_recommender.reviewlog import (
     gh_json_values,
     pr_files,
 )
-from fake_github import FakeGitHub, merged_pr   # noqa: E402  (tests/ is on sys.path under pytest)
+from fake_github import HEAD_SHA, FakeGitHub, merged_pr   # noqa: E402  (tests/ is on sys.path under pytest)
+import test_workflows  # noqa: E402  (the lookup step, as the workflow spells it)
 
 OWNER, NAME, NUMBER = "acme", "widgets", 7
 REF = "2026-11-10T00:00:00Z"          # creation time of the PR under review
@@ -169,6 +171,155 @@ def test_gh_error_keeps_the_first_words_of_the_invocation_only(fake_gh):
     assert "alice,bob" not in info.value.cmd     # ... but the payload is not echoed as a command
 
 
+# ---------- the lookup step of the workflow_run example, through the real gh ----------
+# Which pull request started a signal run: the step reads the run, then asks for
+# the pull requests whose head is the branch the run was on. Its reading of what
+# comes back is put to the proof in test_workflows.py, against lines written by
+# hand; here the real `gh` brings them, through the workflow's own jq filter,
+# from what the API answers. The stand-in lists every pull request it holds,
+# whatever the filters say — what the step asked for is read off its requests.
+
+RUN_ID = "123"                                      # the signal run the step is given
+RUN_CREATED = "2026-11-26T12:00:00Z"                # when it was created
+OTHER_SHA = "f" * 40                                # a head commit that is not the run's
+LISTING_FAILED = "::error::could not list the pull requests whose head is the branch the run was on"
+
+
+def _pull(number, state, sha, branch="feature/x", head="someone/fork", closed_at=None,
+          created_at="2026-11-25T12:00:00Z", merged_at=None) -> dict:
+    """A pull request as the listing gives it. `head` is the owner and the name
+    of the repository its head is in; none for one whose fork is gone."""
+    owner, _, name = (head or "").partition("/")
+    repo = {"owner": {"login": owner}, "name": name} if head else None
+    return {"number": number, "state": state, "merged_at": merged_at, "closed_at": closed_at,
+            "created_at": created_at, "head": {"sha": sha, "ref": branch, "repo": repo}}
+
+
+def _lookup(fake_gh, tmp_path, run=None, run_id=RUN_ID, head_sha=HEAD_SHA):
+    """Run the find job's step as the workflow spells it — `bash -e`, the real
+    `gh` through the shim — for the signal run `run_id` on `head_sha` of
+    someone/fork:feature/x. Returns the process and what it wrote to GITHUB_OUTPUT."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    shutil.copy(os.environ["GH_BIN"], bin_ / "gh")   # the shim, under the name the step calls
+    (bin_ / "gh").chmod(0o755)
+    script = tmp_path / "lookup.sh"
+    script.write_text("\n".join(test_workflows._run_scripts(test_workflows._lookup_step())) + "\n",
+                      encoding="utf-8")
+    output = tmp_path / "output"
+    fake_gh.runs[int(run_id)] = run or {"id": int(run_id), "head_sha": HEAD_SHA, "head_branch": "feature/x",
+                                        "head_repository": {"full_name": "someone/fork"},
+                                        "created_at": RUN_CREATED}
+    proc = subprocess.run(
+        [shutil.which("bash"), "-e", str(script)],
+        env={**os.environ, "PATH": f"{bin_}:/usr/bin:/bin", "REPO": f"{OWNER}/{NAME}", "RUN_ID": run_id,
+             "HEAD_SHA": head_sha, "GITHUB_OUTPUT": str(output)},
+        capture_output=True, text=True)
+    return proc, output.read_text(encoding="utf-8") if output.exists() else ""
+
+
+def _pages(fake_gh) -> list[tuple[str, dict]]:
+    """(raw query, decoded query) of each page of the listing the step asked for."""
+    return [(path.split("?", 1)[1], parse_qs(urlparse(path).query))
+            for path, _ in fake_gh.calls("GET", f"/{SLUG}/pulls?")]
+
+
+def test_lookup_step_reads_the_run_then_lists_by_its_head(fake_gh, tmp_path):
+    """Two calls, both GET. The head asked for is the owner of the repository
+    the run's head is in and the branch the run was on, as the run names them:
+    one query parameter, encoded whatever the branch name holds. Open, closed
+    and merged pull requests are listed alike, and the step weighs each line
+    as it reads it."""
+    branch = "feature/x#1?*&=(a b)"
+    run = {"id": int(RUN_ID), "event": "pull_request", "head_sha": HEAD_SHA, "head_branch": branch,
+           "head_repository": {"full_name": "SomeOne/Fork"}, "created_at": RUN_CREATED}
+    later = "2026-11-26T12:00:01Z"
+    fake_gh.open_prs = [
+        _pull(7, "open", OTHER_SHA, branch=branch),                            # pushed to again since the run
+        _pull(8, "closed", HEAD_SHA, branch=branch, closed_at="2026-11-25T13:00:00Z"),   # closed before it
+        _pull(9, "open", HEAD_SHA, branch="feature/y"),                        # the commit on another branch
+        _pull(10, "open", HEAD_SHA, branch=branch, head=None),                 # a fork that is gone: not this head
+        _pull(11, "closed", HEAD_SHA, branch=branch, closed_at=later, created_at=later, merged_at=later),
+        _pull(12, "open", HEAD_SHA, branch=branch, head="other/fork"),         # … nor the commit from another fork
+        _pull(42, "open", HEAD_SHA, branch=branch, head="SomeOne/Fork"),       # GitHub does not mind the case
+    ]
+    proc, output = _lookup(fake_gh, tmp_path, run=run)
+    assert (proc.returncode, output, proc.stdout, proc.stderr) == (0, "number=42\n", "", "")
+    assert [(m, path.split("?")[0]) for m, path, _ in fake_gh.requests] == [
+        ("GET", f"/{SLUG}/actions/runs/{RUN_ID}"), ("GET", f"/{SLUG}/pulls")]
+    [(raw, query)] = _pages(fake_gh)
+    assert query == {"head": [f"SomeOne:{branch}"], "state": ["all"], "per_page": ["100"]}
+    # Whatever the branch name holds, it makes one parameter and no more.
+    assert re.fullmatch(r"[A-Za-z0-9._~+%-]*", re.search(r"(?:^|&)head=([^&]*)", raw)[1])
+
+
+@pytest.mark.parametrize("listed, count", [
+    ([_pull(42, "open", OTHER_SHA)], 1),            # pushed to again: listed, with the head it has now
+    ([], 0),                                        # the branch is gone, and nothing has that head
+])
+def test_lookup_step_asks_once_and_says_when_no_pull_request_has_the_head(fake_gh, tmp_path, listed, count):
+    fake_gh.open_prs = listed
+    proc, output = _lookup(fake_gh, tmp_path)
+    said = ("no open pull request that was open when the run was created has the head commit of the run on the "
+            f"branch the run was on, among the {count} the listing listed: nothing to recommend")
+    assert (proc.returncode, output, proc.stderr) == (0, "number=\n", "")
+    assert proc.stdout.rstrip("\n") == said
+    assert len(_pages(fake_gh)) == 1                # asked once, whatever came back
+
+
+def test_lookup_step_reads_the_whole_listing_before_it_names_a_pull_request(fake_gh, tmp_path):
+    """250 pull requests have that head: three pages, each asked for with the
+    same head and state. The one open with the commit of the run is on the
+    first page; the one closed since the run was created, which may have
+    started it, is on the last. Read to the end there are two candidates, and
+    none is named. Were the first page taken for the listing, the open one
+    would be written to for the pull request that started the run."""
+    fake_gh.open_prs = ([_pull(42, "open", HEAD_SHA)]
+                        + [_pull(1000 + i, "open", OTHER_SHA) for i in range(248)]
+                        + [_pull(8, "closed", HEAD_SHA, closed_at="2026-11-26T12:00:01Z")])
+    proc, output = _lookup(fake_gh, tmp_path)
+    said = ("several pull requests have the head commit of the run on the branch the run was on: #8, #42. "
+            "Open, or closed since the run was created: nothing tells which one started it, nothing to recommend")
+    assert (proc.returncode, output, proc.stderr) == (0, "number=\n", "")
+    assert proc.stdout.rstrip("\n") == said
+    pages = _pages(fake_gh)
+    assert [query.get("page", ["1"])[0] for _, query in pages] == ["1", "2", "3"]
+    assert all(query["head"] == ["someone:feature/x"] and query["state"] == ["all"] for _, query in pages)
+
+
+@pytest.mark.parametrize("failing_page", [2, 3])
+def test_lookup_step_fails_when_a_page_of_the_listing_cannot_be_read(fake_gh, tmp_path, failing_page):
+    """What was listed up to a page that failed is not the listing: the pull
+    request that page has may be the one that started the run. So the step
+    fails, and names nobody — not the open one it read before, though that is
+    what the first page alone would have it name. The second page holds none
+    but others; the third, the one closed since the run was created."""
+    fake_gh.open_prs = ([_pull(42, "open", HEAD_SHA)]
+                        + [_pull(1000 + i, "open", OTHER_SHA) for i in range(298)]
+                        + [_pull(8, "closed", HEAD_SHA, closed_at="2026-11-26T12:00:01Z")])
+    fake_gh.fail_queue.append((f"page={failing_page}", 502, 1))
+    proc, output = _lookup(fake_gh, tmp_path)
+    assert proc.returncode != 0 and output == ""
+    assert proc.stdout.rstrip("\n") == LISTING_FAILED and proc.stderr != ""
+    assert len(_pages(fake_gh)) == failing_page      # and it stopped there
+
+
+@pytest.mark.parametrize("what, part, status, said", [
+    ("the listing", f"/{SLUG}/pulls?head", 403, LISTING_FAILED),
+    ("the listing", f"/{SLUG}/pulls?head", 502, LISTING_FAILED),
+    ("the run", "actions/runs", 404, f"::error::could not read what run {RUN_ID} was"),
+])
+def test_lookup_step_fails_when_the_api_will_not_answer(fake_gh, tmp_path, what, part, status, said):
+    """A call that fails ends the step with an error. It must not read as "no
+    pull request": that would skip the recommendation and leave a green run."""
+    fake_gh.fail_queue.append((part, status, 1))
+    proc, output = _lookup(fake_gh, tmp_path)
+    assert proc.returncode != 0 and output == ""
+    assert proc.stdout.rstrip("\n") == said and proc.stderr != ""
+    if what == "the run":
+        assert _pages(fake_gh) == []                # the listing was not even asked for
+
+
 # ---------- reviewlog against the fake API ----------
 
 def test_fetch_merged_prs_pages_and_completes_truncated_file_lists(fake_gh):
@@ -259,12 +410,15 @@ def test_our_comments_are_told_by_github_s_answer_and_by_the_record(fake_gh, cap
         {"id": 7, "user": author, "body": MARKER + "\nthe record not at the end\n\n" + record("dave") + "\nsaid by hand"},
         # under the title an earlier version used: a record at its end does not make it this action's
         {"id": 8, "user": author, "body": action.OLD_MARKERS[0] + "\n旧内容\n\n" + record("dave")},
+        # the part after `; unconfirmed:` is no list of logins: changed by hand, so none of it is relied on
+        {"id": 9, "user": author, "body": MARKER + "\nunder our title\n\n"
+                                         "<!-- pr-reviewer-recommender requested: alice; unconfirmed: who knows -->"},
     ]
     ours = action._our_comments(OWNER, NAME, NUMBER)
     assert [(c.id, c.record) for c in ours] == [(2, action.Record(requested=("alice", "bobhu")))]   # the 123rd; oldest first
     assert ours[0].body.startswith(MARKER)
     out = capsys.readouterr().out
-    for said in (5, 6, 7, 8):   # the token's, but not known to be this action's
+    for said in (5, 6, 7, 8, 9):   # the token's, but not known to be this action's
         assert f"note: comment {said} is under a title of this action but is not known to be this " \
             "action's: left alone" in out
     assert "note: comment 1" not in out and "note: comment 3" not in out and "note: comment 4" not in out
@@ -353,6 +507,8 @@ def scenario(fake_gh, tmp_path, monkeypatch):
     fake_gh.commits.append({"login": "some-integration", "email": "app@x",   # a GitHub App
                             "date": "2026-10-01T00:00:00Z", "type": "Bot"})
     fake_gh.commits_by_ref[head_commit(repo)] = fake_gh.commits   # reachable from what is checked out
+    fake_gh.commits_by_ref["main"] = fake_gh.commits               # the base branch: where its tip is read
+    fake_gh.commits_by_ref["release/2.0"] = fake_gh.commits        # and the branch some tests make the PR target
     fake_gh.merged = [merged_pr(3, "2026-05-01T00:00:00Z", "frank", ["java/a/His.java"],
                                 [("frank", "COMMENTED", "2026-05-02T00:00:00Z")])]
     monkeypatch.setenv("GITHUB_REPOSITORY", f"{OWNER}/{NAME}")
@@ -439,7 +595,9 @@ def test_action_looks_identities_up_in_the_history_it_reads(scenario):
     scenario.commits_by_ref[head] = scenario.commits                   # the base branch
     scenario.commits = [{"login": "dave", "email": "dave@x", "date": "2026-10-01T00:00:00Z"}]
     assert action.main() == 0
-    assert parse_qs(urlparse(scenario.calls("GET", "commits")[0][0]).query)["sha"] == [head]
+    # Of the reads of the commits, the one with a window is the identity scan.
+    scanned = [path for path, _ in scenario.calls("GET", "commits") if "since=" in path]
+    assert parse_qs(urlparse(scanned[0]).query)["sha"] == [head]
     assert _reviewers(scenario.comments[0]["body"]) == ["@alice", "@BobHu", "@carol"]
 
 
@@ -852,14 +1010,87 @@ def test_action_names_those_it_could_not_confirm_when_its_comment_may_or_may_not
             "of requested reviewers for them") in capsys.readouterr().err
 
 
-def test_action_sends_the_edit_again_when_its_first_answer_was_lost(scenario, capsys):
-    """An edit sets the text: sent again, it changes nothing — as posting again would."""
+def test_action_does_not_send_the_edit_again_when_it_landed_and_the_answer_was_lost(scenario, capsys):
+    """The edit was carried out and the answer never arrived. It is looked for —
+    the comment carries this run's text — and not sent again: sent again blind,
+    it would be one too many whenever the one before had not landed."""
     scenario.comments = [_old()]
     scenario.drop_answer = "issues/comments/55"
     assert action.main() == 0
+    assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/55")]
+    assert [c["id"] for c in scenario.comments] == [55] and REQUESTED in scenario.comments[0]["body"]
+    assert "updated recommendation comment 55 in place (the answer to the request did not confirm it)" \
+        in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("listing", [500, 403])
+def test_action_does_not_send_the_edit_again_when_it_cannot_look_after_a_lost_answer(scenario, capsys, listing):
+    """As with the POST: the answer to the edit was lost, and the comments
+    cannot be listed to tell whether it landed. The edit is not sent again, and
+    the run fails on its own error — not on a refusal to tell, which would
+    have the comment known not to be up and those asked on no record, where it
+    may carry the record of them."""
+    scenario.comments = [_old()]
+    scenario.query_status = _listings_fail_from_the_second(listing)
+    scenario.drop_answer = "issues/comments/55"
+    assert action.main() == 1
+    assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/55")]
+    assert REQUESTED in scenario.comments[0]["body"]         # the edit did land
+    err = capsys.readouterr().err
+    assert "error: could not list the comments to tell whether the edit of recommendation comment 55 landed" in err
+    assert MAY_BE_UP in err and ON_NO_RECORD not in err
+    last = err.rstrip("\n").splitlines()[-1]
+    assert last.startswith("error: gh api -X PATCH failed") and f"(HTTP {listing})" not in last
+
+
+def test_action_says_the_record_may_be_up_when_the_retry_of_its_edit_is_refused(scenario, capsys):
+    """The first try of the edit got no answer and was not carried out; the
+    second is refused. Of the first try that says nothing — sent again, it
+    might make two comments — so the comment is looked at once more; it does
+    not carry this run's text. The run fails on the first try's failure, and
+    the log does not say that nobody is on a record."""
+    scenario.comments = [_old("alice")]
+    scenario.fail_queue.append(("PATCH", 502, 1))
+    scenario.comment_status = 403
+    assert action.main() == 1
+    assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/55")] * 2
+    assert scenario.comments == [_old("alice")]
+    out, err = capsys.readouterr()
+    assert ("note: the edit of recommendation comment 55 was sent again after an answer that did not confirm the "
+            "try before, and was refused this time (Resource not accessible by integration (HTTP 403))") in out
+    assert "error:" in err and "(HTTP 502)" in err
+    assert ("note: reviews were requested on this run from @bobhu and @carol; whether the comment that keeps the "
+            "record was posted is not known: where it was not, they are on no record, and the next run finds "
+            "them on the pull request's list of requested reviewers") in err
+    assert "; they are on no record, and the next run" not in err
+
+
+def test_action_takes_its_edit_as_done_when_the_retry_is_refused_and_the_comment_carries_its_text_afterwards(
+        scenario, capsys):
+    """As above where the first try landed, and the listing right after did not
+    show it yet; the second try is refused. Listed again, the comment carries
+    this run's text: edited once, and the run goes on."""
+    scenario.comments = [_old()]
+    scenario.drop_answer = "issues/comments/55"
+    real, edited, hidden = scenario.route, [], []
+
+    def route(method, path, body):
+        status, payload, link = real(method, path, body)
+        if method == "PATCH":
+            edited.append(1)
+        elif method == "POST" and edited and not hidden:
+            hidden.append(1)                 # the listing after the first try: the comment is not in it
+            comments = payload["data"]["repository"]["pullRequest"]["comments"]
+            comments["nodes"] = [n for n in comments["nodes"] if n["databaseId"] != 55]
+            scenario.comment_status = 403    # the next PATCH is refused: the second try is
+        return status, payload, link
+
+    scenario.route = route
+    assert action.main() == 0
     assert _issue_writes(scenario) == [("PATCH", f"/{SLUG}/issues/comments/55")] * 2
     assert [c["id"] for c in scenario.comments] == [55] and REQUESTED in scenario.comments[0]["body"]
-    assert "updated recommendation comment 55 in place" in capsys.readouterr().out
+    assert "updated recommendation comment 55 in place (the answer to the request did not confirm it)" \
+        in capsys.readouterr().out
 
 
 # ---------- the post ----------
@@ -905,19 +1136,82 @@ def test_action_accepts_a_comment_that_landed_on_the_last_try_whose_answer_was_l
         in capsys.readouterr().out
 
 
-def test_action_does_not_post_again_when_it_cannot_look_after_a_lost_answer(scenario, capsys):
-    """The answer to the POST was lost, and the comments cannot be listed to
-    tell whether it landed: not known either way, so the POST is not repeated.
-    The run fails on the POST's own error."""
-    listings = []
+def test_action_says_the_record_may_be_up_when_the_retry_of_its_comment_is_refused(scenario, capsys):
+    """The first try of the comment got no answer and was not carried out; the
+    second is refused. Of the first try that says nothing — sent again, it
+    might make two comments — so the comment is looked for once more; not
+    there, the run fails on the first try's failure. The log says that those
+    asked may be on a record, not that nobody is."""
+    scenario.fail_queue.append((f"POST /{SLUG}/issues/{NUMBER}/comments", 502, 1))
+    scenario.comment_status = 403
+    assert action.main() == 1
+    assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")] * 2
+    assert scenario.comments == [] and _listings(scenario) == 1 + 2
+    out, err = capsys.readouterr()
+    assert ("note: the comment was sent again after an answer that did not confirm the try before, and was "
+            "refused this time (Resource not accessible by integration (HTTP 403))") in out
+    assert "error:" in err and "(HTTP 502)" in err
+    assert ("note: reviews were requested on this run from @alice, @bobhu and @carol; whether the comment that "
+            "keeps the record was posted is not known: where it was not, they are on no record, and the next "
+            "run finds them on the pull request's list of requested reviewers") in err
+    assert "; they are on no record, and the next run" not in err
 
-    def status(query: str) -> int | None:
+
+def test_action_takes_its_comment_as_posted_when_the_retry_is_refused_and_it_is_there_afterwards(scenario, capsys):
+    """As above where the first try landed, and the listing right after did not
+    show it yet; the second try is refused. Listed again, it is there: posted
+    once, and the run goes on."""
+    scenario.drop_answer = f"/issues/{NUMBER}/comments"
+    real, posted, hidden = scenario.route, [], []
+
+    def route(method, path, body):
+        status, payload, link = real(method, path, body)
+        if method == "POST" and f"/issues/{NUMBER}/comments" in path:
+            posted.append(1)
+        elif method == "POST" and posted and not hidden:
+            hidden.append(1)                 # the listing after the first try: the comment is not in it
+            comments = payload["data"]["repository"]["pullRequest"]["comments"]
+            comments["nodes"] = [n for n in comments["nodes"] if not n["body"].startswith(MARKER)]
+            scenario.comment_status = 403    # the next POST is refused: the second try is
+        return status, payload, link
+
+    scenario.route = route
+    assert action.main() == 0
+    assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")] * 2
+    assert len(scenario.comments) == 1 and REQUESTED in scenario.comments[0]["body"]
+    assert "posted recommendation comment 100 (the answer to the request did not confirm it)" \
+        in capsys.readouterr().out
+
+
+def _listings_fail_from_the_second(status: int):
+    """For `scenario.query_status`: the comments are listed once, as before anything is
+    written; every listing after that is answered with `status`."""
+    seen = []
+
+    def answer(query: str) -> int | None:
         if "comments(first" in query:
-            listings.append(query)
-            return 500 if len(listings) > 1 else None       # every listing after the first one fails
+            seen.append(query)
+            return status if len(seen) > 1 else None
         return None
 
-    scenario.query_status = status
+    return answer
+
+
+MAY_BE_UP = ("note: reviews were requested on this run from @alice, @bobhu and @carol; whether the comment that "
+             "keeps the record was posted is not known: where it was not, they are on no record, and the next "
+             "run finds them on the pull request's list of requested reviewers")
+ON_NO_RECORD = "; they are on no record, and the next run"
+
+
+@pytest.mark.parametrize("listing", [500, 403])
+def test_action_does_not_post_again_when_it_cannot_look_after_a_lost_answer(scenario, capsys, listing):
+    """The answer to the POST was lost, and the comments cannot be listed to
+    tell whether it landed — the API broke down, or refused to tell: not known
+    either way, so the POST is not repeated. The run fails on the POST's own
+    error, whichever way the listing failed. Were a refusal to tell raised as
+    it is, it would pass for a refusal to carry the comment: known not to be
+    up, and those asked said to be on no record."""
+    scenario.query_status = _listings_fail_from_the_second(listing)
     scenario.drop_answer = f"/issues/{NUMBER}/comments"
     assert action.main() == 1
     assert _issue_writes(scenario) == [("POST", f"/{SLUG}/issues/{NUMBER}/comments")]
@@ -926,9 +1220,9 @@ def test_action_does_not_post_again_when_it_cannot_look_after_a_lost_answer(scen
     assert "error: could not list the comments to tell whether the last try landed" in err
     # The comment is up, and with it the record. The action does not know: it says that, and
     # not that nobody is on the record.
-    assert ("note: reviews were requested on this run from @alice, @bobhu and @carol; whether the comment that "
-            "keeps the record was posted is not known: where it was not, they are on no record, and the next "
-            "run finds them on the pull request's list of requested reviewers") in err
+    assert MAY_BE_UP in err and ON_NO_RECORD not in err
+    last = err.rstrip("\n").splitlines()[-1]
+    assert last.startswith("error: gh api -X POST failed") and f"(HTTP {listing})" not in last
 
 
 # ---------- a comment an overlapping run left behind ----------
@@ -980,6 +1274,110 @@ def test_action_adds_no_such_line_when_it_read_the_branch_targeted(scenario, mon
     body = scenario.comments[0]["body"]
     assert body.splitlines()[:4] == [MARKER, "", "This PR touches `java/a` and `java/b`.", ""]
     assert "Based on" not in body
+
+
+HELD_RUN = ("No review was requested on this run: the reviewers above were chosen for `main`, and the pull request "
+            "targets `release/2.0` (see the note above). Add them in the Reviewers box if they fit the change.")
+
+
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target", " pull_request_target "])
+def test_action_requests_nobody_on_a_run_of_a_pull_request_event_that_read_another_branch(
+        scenario, monkeypatch, event, capsys):
+    """On pull_request and pull_request_target what is on disk is the base
+    commit as the event had it, and a re-run keeps it. Where the pull request
+    targets another branch now, it was made to since. Scored against a branch
+    it no longer targets, the people chosen are not those a run on the new one
+    would choose, and a request cannot be taken back. The comment is posted,
+    says which branch was read, and says that no review was requested."""
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    assert action.main() == 0
+    assert scenario.calls("POST", "requested_reviewers") == [] and len(scenario.comments) == 1
+    body = scenario.comments[0]["body"]
+    assert "> ℹ️ Based on `main`, not on `release/2.0`" in body and _reviewers(body) == ["@alice", "@BobHu", "@carol"]
+    assert f"\n{HELD_RUN}\n" in body
+    assert "Reviews requested from" not in body and "Would request" not in body
+    assert body.endswith("\n" + record())
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("event", ["", "workflow_run", "push", "workflow_dispatch", "pull_request_comment"])
+def test_action_requests_reviewers_on_a_run_of_any_other_event_that_read_another_branch(scenario, monkeypatch, event):
+    """Under workflow_run another branch is the usual case — only the default
+    branch may be checked out there — and the comment says so and requests all
+    the same. The action used on its own, and any other event: likewise."""
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "main")
+    if event:
+        monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    else:
+        monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ORDER
+    body = scenario.comments[0]["body"]
+    assert REQUESTED in body and "> ℹ️ Based on `main`, not on `release/2.0`" in body
+    assert "No review was requested" not in body and body.endswith("\n" + record(*ORDER))
+
+
+def test_action_names_the_setting_and_not_the_branch_when_reviews_are_off(scenario, monkeypatch):
+    """With `request-reviewers: false` no review is requested whatever branch
+    was read: the comment says that, and not that another branch was."""
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    monkeypatch.setenv("REQUEST_REVIEWERS", "false")
+    assert action.main() == 0
+    body = scenario.comments[0]["body"]
+    assert "No review was requested (`request-reviewers: false`)." in body and "if they fit the change" not in body
+
+
+def test_action_says_in_a_dry_run_that_no_review_would_be_requested_for_another_branch(scenario, monkeypatch, capsys):
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    monkeypatch.setenv("DRY_RUN", "true")
+    assert action.main() == 0
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    body = capsys.readouterr().out.split("--- comment ---\n")[1].split("\n---------------")[0]
+    assert f"\n{HELD_RUN}\n" in body and body.endswith("\n" + record())
+
+
+def test_action_requests_nobody_after_the_pull_request_was_made_to_target_another_branch_while_it_was_read(
+        scenario, monkeypatch):
+    """Read against the branch the workflow has on disk, then seen to target
+    another one when read again: as if it had targeted that one from the
+    start. Whom an earlier run asked stays on the record."""
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "release/2.0")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    scenario.comments = [_old("alice")]
+
+    def retarget():
+        scenario.pull["base_ref"] = "main"
+        scenario.on_files = None
+
+    scenario.on_files = retarget
+    assert action.main() == 0
+    assert _pull_reads(scenario) == 3 and scenario.calls("POST", "requested_reviewers") == []
+    body = scenario.comments[0]["body"]
+    assert "the reviewers above were chosen for `release/2.0`, and the pull request targets `main`" in body
+    assert body.endswith("\n" + record("alice"))
+
+
+def test_action_keeps_what_an_earlier_run_could_not_confirm_when_it_requests_nobody_for_another_branch(
+        scenario, monkeypatch, capsys):
+    """On a run that requests nobody, what became of an unconfirmed request is
+    read all the same, and the record says it."""
+    scenario.pull["base_ref"] = "release/2.0"
+    monkeypatch.setenv("BASE_REF", "main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
+    scenario.pull["requested_reviewers"] = ["bobhu", "alice"]
+    assert action.main() == 0
+    body = scenario.comments[0]["body"]
+    assert body.endswith("\n" + record("bobhu", "alice"))
+    assert "It is not known whether the review request for @alice" not in body
 
 
 def test_action_does_not_request_who_is_already_on_the_list(scenario):
@@ -1225,6 +1623,94 @@ def test_action_names_those_it_could_not_confirm_apart_from_those_it_asked(scena
     assert body.endswith("\n" + record("alice", "carol", unconfirmed=["bobhu"]))
 
 
+def test_action_counts_a_request_it_could_not_confirm_on_this_run_towards_top_n(scenario, monkeypatch):
+    """One reviewer is on the record from an earlier run, and the request this
+    run makes for the next in the ranking could not be confirmed. That request
+    takes a place as much as the one on the record does — it may have reached
+    the person — so with `top-n` at 2 nobody is asked after it: carol, next in
+    the ranking, is passed over and named. Were the place hers, three people
+    would have been told with `top-n` at 2."""
+    monkeypatch.setenv("TOP_N", "2")
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.comments = [_old("alice")]                     # asked before; not at the top now
+    _busy_elsewhere(scenario)                               # BobHu and carol at the top in her place
+    scenario.fail_queue.append(("requested_reviewers", 502, 3))   # every try for BobHu: not carried out
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["bobhu"] * 3
+    body = scenario.comments[0]["body"]
+    assert ("Not asked, as this action asks at most 2 reviewers per pull request: @carol. "
+            "It is not known whether the review request for @BobHu reached GitHub (injected 502 (HTTP 502)); "
+            "add @BobHu in the Reviewers box.") in body
+    assert body.endswith("\n" + record("alice", unconfirmed=["bobhu"]))
+
+
+def test_action_keeps_a_place_for_a_request_whose_retry_is_refused(scenario, monkeypatch, capsys):
+    """The first try got no answer that confirms it, and the list did not show
+    the request; the second try is refused outright. The refusal says nothing
+    of the first try — the request may have landed, and the second one been
+    refused for want of a right that was there a moment ago — so it is not
+    called one that failed, which would free the place and have a third person
+    told with `top-n` at 2. It is one not known to have landed: the place is
+    kept, and a later run tells what became of it."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.fail_queue.append(("requested_reviewers", 502, 1))   # the first try for alice: not carried out
+    scenario.reject_reviewers = {"alice": 422}                     # the second: refused
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == \
+        ["alice", "alice", "bobhu"]
+    assert scenario.pull["requested_reviewers"] == ["bobhu"]
+    body = scenario.comments[0]["body"]
+    assert "Reviews requested from @BobHu." in body
+    assert ("It is not known whether the review request for @alice reached GitHub (injected 502 (HTTP 502)); "
+            "add @alice in the Reviewers box.") in body
+    assert "Could not request" not in body and "Not asked" not in body      # carol does not get her place
+    assert body.endswith("\n" + record("bobhu", unconfirmed=["alice"]))
+    out = capsys.readouterr().out
+    assert ("note: the review request for @alice was sent again after an answer that did not confirm the try "
+            "before, and was refused this time (Reviews may only be requested from collaborators. (HTTP 422))"
+            ) in out
+    # A later run finds her on the list: the first try landed after all. Asked,
+    # and nobody else is: her place stays hers, though she is not among the top.
+    scenario.pull["requested_reviewers"].append("alice")
+    scenario.open_prs = [{"requested_reviewers": [{"login": "alice"}]}] * 10   # carol at the top in her place
+    scenario.requests.clear()
+    assert action.main() == 0
+    assert scenario.calls("POST", "requested_reviewers") == []
+    body = scenario.comments[0]["body"]
+    assert "Already requested: @BobHu." in body and HELD in body
+    assert NOT_CONFIRMED not in body and "Reviews requested from" not in body
+    assert body.endswith("\n" + record("bobhu", "alice"))
+    assert "could not confirm" not in capsys.readouterr().out
+
+
+def test_action_counts_a_request_as_made_when_its_retry_is_refused_and_the_list_has_it_afterwards(
+        scenario, monkeypatch, capsys):
+    """As above, where the first try landed and only the list, read at once,
+    did not show it yet; the second try is refused — the right to ask is gone
+    in the meantime. The list is read again after the refusal, as after a lost
+    answer, and has the request now: asked, once."""
+    scenario.drop_answer = "requested_reviewers"        # the first try: carried out, not answered
+    real, readings = action._requested, []
+
+    def requested(*args):
+        readings.append(1)
+        if len(readings) == 1:
+            scenario.reject_reviewers["alice"] = 422         # from here on, asking for her is refused
+            return set()                                     # not visible at once: GitHub's lists lag a little
+        return real(*args)
+
+    monkeypatch.setattr(action, "_requested", requested)
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == \
+        ["alice", "alice", "bobhu", "carol"]
+    body = scenario.comments[0]["body"]
+    assert REQUESTED in body and "Could not request" not in body
+    assert body.endswith("\n" + record("alice", "bobhu", "carol"))
+    out = capsys.readouterr().out
+    assert "was refused this time (Reviews may only be requested from collaborators. (HTTP 422))" in out
+    assert out.count("did not confirm it; GitHub lists them as requested") == 1
+
+
 def test_action_counts_a_request_that_landed_after_the_last_reading_once_a_later_run_sees_it(scenario, monkeypatch, capsys):
     """The request landed after the list was read for the last time. A later run
     finds alice on the list: asked after all. Her place stays hers, so that no
@@ -1293,6 +1779,113 @@ def test_action_leaves_the_place_to_another_when_nothing_is_left_of_a_request_it
     assert "Reviews requested from @carol. Already requested: @BobHu." in body
     assert "Not asked" not in body                              # the second place is carol's now
     assert body.endswith("\n" + record("bobhu", "carol"))
+
+
+def _gone_between(scenario, login: str, state: str = "") -> None:
+    """`login` leaves the list of requested reviewers after the action listed
+    the reviews and before it read the pull request again — by submitting a
+    review (`state`), as GitHub takes a reviewer off that list the moment they
+    do, or by the request's being taken off (`state` empty). The reviews,
+    listed before, do not say they reviewed; the list, read after, does not say
+    they were asked."""
+    real = scenario.route
+    gone = []
+
+    def route(method, path, body):
+        answer = real(method, path, body)
+        if method == "GET" and f"/pulls/{NUMBER}/reviews" in path and not gone:
+            gone.append(1)
+            scenario.pull["requested_reviewers"].remove(login)
+            if state:
+                scenario.reviews = [{"user": {"login": login}, "state": state}]
+        return answer
+
+    scenario.route = route
+
+
+def test_action_does_not_ask_again_one_who_reviewed_between_the_listing_of_the_reviews_and_the_last_reading(
+        scenario, capsys):
+    """Alice was requested by hand, so is on no record of this action, and
+    submits her review in that moment. On neither the reviews, listed before she
+    did, nor the list, read after, she would be asked for the review she just
+    gave. The list as read before the files were read has her on it: asked for
+    already."""
+    scenario.pull["requested_reviewers"] = ["alice"]
+    _gone_between(scenario, "alice", "APPROVED")
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["bobhu", "carol"]
+    body = scenario.comments[0]["body"]
+    assert "Reviews requested from @BobHu and @carol. Already requested: @alice." in body
+    assert "Already reviewed" not in body
+    assert body.endswith("\n" + record("bobhu", "carol"))
+
+
+def test_action_keeps_the_place_of_one_who_reviewed_between_the_listing_of_the_reviews_and_the_last_reading(
+        scenario, monkeypatch, capsys):
+    """An earlier run could not confirm its request for alice; it landed. She
+    submits her review in the moment between the listing of the reviews and the
+    last reading of the pull request, and is no longer among the top. Gone by
+    those two, her place would be carol's, and three people would be told with
+    `top-n` at 2. The list of requested reviewers as read before the files were
+    read has her on it: the request landed, and the place stays hers."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
+    scenario.pull["requested_reviewers"] = ["bobhu", "alice"]
+    _busy_elsewhere(scenario)
+    _gone_between(scenario, "alice", "APPROVED")
+    assert action.main() == 0
+    assert scenario.calls("POST", "requested_reviewers") == []
+    body = scenario.comments[0]["body"]
+    assert "Already requested: @BobHu." in body and HELD in body
+    assert body.endswith("\n" + record("bobhu", "alice"))
+    assert "nothing is held for them" not in capsys.readouterr().out
+
+
+def test_action_does_not_ask_again_one_whose_request_was_taken_off_between_the_listing_of_the_reviews_and_the_last_reading(
+        scenario, capsys):
+    """BobHu was requested by hand, and the request is taken off in that moment
+    — somebody with a say in it did not want him asked. Gone by the list as
+    read last, he would be asked for the review that was just un-asked for."""
+    scenario.pull["requested_reviewers"] = ["BobHu"]
+    _gone_between(scenario, "BobHu")
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["alice", "carol"]
+    body = scenario.comments[0]["body"]
+    assert "Reviews requested from @alice and @carol. Already requested: @BobHu." in body
+    assert body.endswith("\n" + record("alice", "carol"))
+
+
+def test_action_does_not_ask_one_who_was_put_on_the_list_between_the_listing_of_the_reviews_and_the_last_reading(
+        scenario, capsys):
+    """Alice is put on the list in that moment — in the Reviewers box. She is
+    waited for already: not asked again. The list as read last has her on it."""
+    scenario.on_files = lambda: scenario.pull["requested_reviewers"].append("alice")
+    assert action.main() == 0
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["bobhu", "carol"]
+    body = scenario.comments[0]["body"]
+    assert "Reviews requested from @BobHu and @carol. Already requested: @alice." in body
+    assert body.endswith("\n" + record("bobhu", "carol"))
+
+
+def test_action_counts_a_request_it_could_not_confirm_as_landed_by_the_last_reading_only(scenario, monkeypatch, capsys):
+    """An earlier run could not confirm its request for alice. The list, read
+    before the files, does not have it; she is put on it in the moment between
+    the listing of the reviews and the last reading — the request may have
+    landed late, or somebody may have asked for her by hand. By the list as read
+    last the place is hers, and stays hers though she is no longer among the
+    top: gone by that list, carol would be asked in it, and three people would
+    have been told with `top-n` at 2."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
+    scenario.pull["requested_reviewers"] = ["bobhu"]
+    _busy_elsewhere(scenario)
+    scenario.on_files = lambda: scenario.pull["requested_reviewers"].append("alice")
+    assert action.main() == 0
+    assert scenario.calls("POST", "requested_reviewers") == []  # and nobody else: two places, two people
+    body = scenario.comments[0]["body"]
+    assert "Already requested: @BobHu." in body and HELD in body
+    assert body.endswith("\n" + record("bobhu", "alice"))
+    assert "nothing is held for them" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("landed", [False, True], ids=["nothing-left-of-it", "landed-after-all"])
@@ -1376,6 +1969,26 @@ def test_action_reads_again_when_the_pull_request_changes_while_it_is_known_who_
     assert "Already reviewed: @carol." in body
     assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["bobhu"]   # alice: no history in java/b
     assert _pull_reads(scenario) == 3 and len(scenario.calls("GET", "/reviews")) == 2
+
+
+def test_action_reads_again_when_the_pull_request_is_retargeted_while_it_is_known_who_reviewed(scenario, capsys):
+    """Made to target another branch while the reviews are listed — the moment
+    before the last reading of the pull request. The files read before are not
+    those of the pull request any more: they are read again, and who has
+    reviewed with them."""
+    scenario.pull["base_ref"] = "release/2.0"
+
+    def retarget():
+        scenario.pull["base_ref"] = "main"
+        scenario.on_reviews = None
+
+    scenario.on_reviews = retarget
+    assert action.main() == 0
+    assert _pull_reads(scenario) == 3
+    assert len(scenario.calls("GET", "/files")) == 2 * 2 and len(scenario.calls("GET", "/reviews")) == 2   # two pages a reading
+    assert len(scenario.comments) == 1
+    assert (f"note: PR #{NUMBER} was made to target main instead of release/2.0 while it was being read: "
+            "reading it again") in capsys.readouterr().out
 
 
 # ---------- a reading that comes to nothing ----------
@@ -1511,6 +2124,114 @@ def test_action_reads_again_when_the_pull_request_is_retargeted_while_it_is_read
     assert _pull_reads(scenario) == 3
     assert (f"note: PR #{NUMBER} was made to target main instead of release/2.0 while it was being read: "
             "reading it again") in capsys.readouterr().out
+
+
+def _moved(scenario, sha: str) -> None:
+    """A commit lands on the base branch of the pull request."""
+    scenario.commits_by_ref["main"] = [{"login": "grace", "email": "grace@x", "date": "2026-10-01T00:00:00Z",
+                                        "sha": sha}, *scenario.commits]
+
+
+def test_action_reads_again_when_the_base_branch_moves_while_it_is_read(scenario, capsys):
+    """The head stays and the branch targeted stays, but that branch moves on.
+    The files GitHub lists are those of the pull request's diff against the
+    branch, and may be others now — a pull request stacked on another, with the
+    one below merged meanwhile. The files are read again, and that is what is
+    scored."""
+    before = action._base_tip(OWNER, NAME, "main")
+    after = "b" * 40
+
+    def move():
+        _moved(scenario, after)
+        scenario.on_files = None
+
+    scenario.on_files = move
+    assert action.main() == 0
+    assert len(scenario.calls("GET", "/files")) == 2 * 2 and _pull_reads(scenario) == 3   # two pages a reading
+    assert len(scenario.comments) == 1
+    assert (f"note: PR #{NUMBER}: the tip of its base branch moved while it was being read "
+            f"({before[:12]} -> {after[:12]}): the diff may be another one now, reading it again") \
+        in capsys.readouterr().out
+
+
+def test_action_fails_when_the_base_branch_keeps_moving_while_it_is_read(scenario, capsys):
+    """Moved on under every reading, the fifth as well. As with a pull request
+    that keeps getting a new head: nothing is written, and the run fails, for no
+    run is sure to come for a push to the base branch."""
+    tips = itertools.count(1)
+    scenario.on_files = lambda: _moved(scenario, f"{next(tips):040x}")
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    assert _pull_reads(scenario) == 1 + 5
+    out, err = capsys.readouterr()
+    assert ("error: PR #7: its head or its base changed 5 times while it was being read; "
+            "nothing was written, and no run is sure to come for the last change") in err
+    assert out.count("the tip of its base branch moved") == 4
+
+
+def test_action_reads_the_tip_of_the_branch_targeted_and_of_no_other(scenario):
+    """Not the default branch's: a move of that one changes nothing for a pull
+    request against another."""
+    scenario.pull["base_ref"] = "release/2.0"
+    assert action.main() == 0
+    tips = [parse_qs(urlparse(path).query)["sha"] for path, _ in scenario.calls("GET", "commits")
+            if "since=" not in path]                            # (the one with a window is the identity scan)
+    assert tips == [["release/2.0"]] * 2                        # once at the start, once before the first write
+
+
+def test_action_does_not_ask_where_the_branch_of_a_closed_pull_request_is(scenario, capsys):
+    """Nothing is written for a pull request that is not open, so where its
+    branch is does not matter — and the branch may be gone."""
+    scenario.pull["state"] = "closed"
+    del scenario.commits_by_ref["main"]
+    assert action.main() == 0
+    assert scenario.calls("GET", "commits") == [] and _no_writes(scenario) == []
+    assert NOT_OPEN in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("rows, said", [
+    ([], "'none'"),               # GitHub lists no commit of it
+    ([{"login": "", "email": "x@x", "date": "2026-10-01T00:00:00Z", "sha": "abc"}], "'abc'"),
+])
+def test_base_tip_fails_rather_than_says_where_a_branch_is_not(fake_gh, rows, said):
+    """Gone by, a move of the branch would not be seen: the tip read before the
+    files and the tip read after would both be "nothing", and be the same."""
+    fake_gh.commits_by_ref["main"] = rows
+    with pytest.raises(GhError) as info:
+        action._base_tip(OWNER, NAME, "main")
+    assert str(info.value) == (f"gh api -X GET failed: the tip of branch 'main' of {OWNER}/{NAME} came back as "
+                               f"{said}, not a commit SHA")
+
+
+def test_base_tip_takes_the_branch_name_as_it_comes_and_the_sha_in_any_case(fake_gh):
+    """Ask for `release/2.0` in the query, encoded; the slash is no path separator there."""
+    fake_gh.commits_by_ref["release/2.0"] = [{"login": "", "email": "x@x", "date": "2026-10-01T00:00:00Z",
+                                              "sha": "A" * 40}]
+    assert action._base_tip(OWNER, NAME, "release/2.0") == "a" * 40
+    path = fake_gh.requests[-1][1]
+    assert path.startswith(f"/{SLUG}/commits?") and parse_qs(urlparse(path).query)["sha"] == ["release/2.0"]
+    assert parse_qs(urlparse(path).query)["per_page"] == ["1"]
+
+
+def test_action_fails_before_it_reads_anything_when_the_tip_of_the_base_branch_is_no_commit(scenario, capsys):
+    scenario.commits_by_ref["main"] = []
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.calls("GET", "/files") == []
+    assert (f"error: gh api -X GET failed: the tip of branch 'main' of {OWNER}/{NAME} came back as 'none', "
+            "not a commit SHA") in capsys.readouterr().err
+
+
+def test_action_says_the_branch_is_gone_and_points_at_no_token(scenario, capsys):
+    """A 404 here is not a token that may not read: the name of the branch comes
+    off the pull request, so what is not there is the branch — deleted since,
+    and nothing can be merged into it."""
+    del scenario.commits_by_ref["main"]
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.calls("GET", "/files") == []
+    err = capsys.readouterr().err
+    assert (f"error: gh api -X GET failed: the branch 'main' of {OWNER}/{NAME}, which the pull request targets, "
+            "is not there (GitHub says 404)") in err
+    assert "hint:" not in err
 
 
 def test_action_recommends_once_the_pull_request_stops_changing_while_it_is_read(scenario, monkeypatch, capsys):

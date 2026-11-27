@@ -8,6 +8,7 @@ exercised is the CLI's own field serialization, pagination and error output.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -20,6 +21,14 @@ def _error(status: int, message: str) -> dict:
             "status": str(status)}
 
 
+def _sha_of(commit: dict) -> str:
+    """The SHA of a commit the test gave none: taken from its author, email and
+    date, so that it is the same from one request to the next and another for
+    another commit — the first of a branch changes when one is put before it."""
+    return hashlib.sha1(json.dumps([commit.get("login"), commit.get("email"), commit.get("date")]).encode()
+                        ).hexdigest()
+
+
 NOT_AN_ARRAY = 'For \'properties/reviewers\', "%s" is not an array.'
 NOT_COLLABORATOR = ("Reviews may only be requested from collaborators. One or more of the users "
                       "or teams you specified is not a collaborator ")   # GitHub's wording, space included
@@ -28,6 +37,7 @@ HEAD_SHA = "1234567890abcdef1234567890abcdef12345678"   # head commit of the pul
 
 ROUTES = [
     ("GET", r"^/repos/[^/]+/[^/]+/pulls$", "open_prs"),
+    ("GET", r"^/repos/[^/]+/[^/]+/actions/runs/(\d+)$", "run"),
     ("GET", r"^/repos/[^/]+/[^/]+/pulls/(\d+)/files$", "pull_files"),
     ("GET", r"^/repos/[^/]+/[^/]+/pulls/(\d+)/reviews$", "reviews"),
     ("GET", r"^/repos/[^/]+/[^/]+/pulls/(\d+)$", "pull"),
@@ -58,7 +68,10 @@ class FakeGitHub:
         # merged PRs, GraphQL node shape
         self.merged: list[dict] = []
         self.merged_files: dict[int, list[str]] = {}   # for PRs with more than 100 files
+        # the pull requests of the repository, as a listing gives them: whatever its
+        # filters say, all of these are listed, a page at a time
         self.open_prs: list[dict] = []
+        self.runs: dict[int, dict] = {}                   # workflow runs by number, REST shape
         self.comments: list[dict] = []
         self.next_comment_id = 100
         self.reviews: list[dict] = []                     # {"login", "state"} as the reviews API lists them
@@ -72,7 +85,7 @@ class FakeGitHub:
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
         self.delete_status = 200
-        # (what "<method> <path>" must contain, status, for how many requests)
+        # (what "<method> <path with its query>" must contain, status, for how many requests)
         self.fail_queue: list[tuple[str, int, int]] = []
         self.drop_answer = ""        # path substring: a write to it is done, but not answered
         self.drop_after = 0          # ... the (drop_after + 1)-th one: those before are answered
@@ -140,7 +153,8 @@ class FakeGitHub:
         for verb, pattern, name in ROUTES:
             m = re.match(pattern, parsed.path)
             if m and verb == method:
-                queued = self._pop_failure(method, parsed.path)
+                # With the query: a page of a listing is told from another by it.
+                queued = self._pop_failure(method, parsed.path + (f"?{parsed.query}" if parsed.query else ""))
                 if queued:
                     return queued, _error(queued, f"injected {queued}"), ""
                 return getattr(self, "_" + name)(m, parsed, query, body or {})
@@ -201,6 +215,12 @@ class FakeGitHub:
         chunk, link = self._page(self.open_prs, parsed, query)
         return 200, chunk, link
 
+    def _run(self, m, parsed, query, body):
+        number = int(m.group(1))
+        if number not in self.runs:
+            return 404, _error(404, "Not Found"), ""
+        return 200, self.runs[number], ""
+
     def _request_reviewers(self, m, parsed, query, body):
         reviewers = body.get("reviewers")
         if not isinstance(reviewers, list):       # what GitHub answers a string
@@ -225,10 +245,11 @@ class FakeGitHub:
         if query.get("until"):
             items = [c for c in items if c["date"] <= query["until"][0]]
         chunk, link = self._page(
-            [{"author": {"login": c["login"], "type": c.get("type", "User")} if c["login"] else None,
+            [{"sha": c.get("sha") or _sha_of(c),
+              "author": {"login": c["login"], "type": c.get("type", "User")} if c["login"] else None,
               "commit": {"author": {"email": c["email"], "name": c.get("name", c["email"])},
                          "committer": {"date": c["date"]}}}
-             for c in items], parsed, query)
+             for i, c in enumerate(items)], parsed, query)
         return 200, chunk, link
 
     def _comments(self, m, parsed, query, body):

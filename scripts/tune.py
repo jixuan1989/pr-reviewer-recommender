@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Parameter grid search on the leak-free backtest.
+"""Parameter grid search on the backtest.
 
 Per PR the commit events and the review events are collected once, frozen at
 the PR's creation time; every parameter combination then re-scores them in
@@ -113,7 +113,7 @@ def evaluate(repo: Repo, cfg: Config) -> tuple[int, int, float, int]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Grid search on the leak-free backtest")
+    ap = argparse.ArgumentParser(description="Grid search on the backtest")
     ap.add_argument("--repo-spec", action="append", required=True, help="name=/path/to/clone")
     ap.add_argument("--owner", default="apache")
     ap.add_argument("--scan-prs", type=int, default=100)
