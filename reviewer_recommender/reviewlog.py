@@ -179,8 +179,10 @@ def fetch_merged_prs(
     """Most recently updated merged PRs (newest first): number, createdAt,
     updatedAt, author, the complete file list (`files.nodes[].path`) and reviews.
 
-    `updated_before` freezes the sample at a point in time so that a backtest
-    run later still sees the same PRs.
+    `updated_before`: only PRs last updated before that moment are returned,
+    so that a backtest run later sees the PRs as they stood then — save for
+    those touched since: they were updated later than that, drop out, and
+    others take their place.
     """
     out: list[dict] = []
     cursor: str | None = None

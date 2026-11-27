@@ -60,8 +60,13 @@ jobs:
           # names neither the owner nor the repository of its head.
           sep=$'\x1f'
           time_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          # Each field comes as the API gives it or not at all: a string as it
+          # is, a missing one as empty, anything else makes jq fail. Written
+          # out as text instead, a number or an object would pass for a name: a
+          # branch called "null" would be looked for, and found.
           run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" \
-            --jq '[.head_sha, .head_branch, (.head_repository.full_name // ""), .created_at] | map(tostring) | join("\u001f")') \
+            --jq 'def text: if type == "string" then . elif . == null then "" else error("not a string") end;
+          [(.head_sha | text), (.head_branch | text), (.head_repository.full_name | text), (.created_at | text)] | join("\u001f")') \
             || { echo "::error::could not read what run $RUN_ID was"; exit 1; }
           IFS=$sep read -r run_sha branch head_repo created <<< "$run" || true
           if [[ "$run_sha" != "$HEAD_SHA" || -z "$branch" ]] \
@@ -91,13 +96,32 @@ jobs:
           # commit of the run and its repository named: that is the one. More
           # than one: nothing tells which. None with the head commit of the run:
           # nothing to recommend, as the one that started it was pushed to since.
-          # Every line is checked for its shape first. A line not understood is
-          # neither "another pull request" nor "none found": taken for either, it
-          # would leave a green run that wrote to the wrong pull request, or to
-          # none.
+          # The times are not trusted altogether, though. They come from
+          # another place than the run's own, each to the second: the pull
+          # request that started the run may be put after it, and the one
+          # candidate left may be another. So one put after the run, by its
+          # time, that is open now and has the head commit of the run now is
+          # kept as a rival, and with one candidate that would be written to
+          # there are two, and nothing is written. A rival closed since is no
+          # rival: were it the one, there is nothing to recommend for it. One
+          # put before the run by its closing time is no rival either: were it
+          # the one, it was open when the run was created and is closed since,
+          # and for its closing to be put before the run the times would be off
+          # by more than the time from the run's creation to it. Alone, a rival
+          # is no candidate: as like a later pull request on a branch brought
+          # back to the run's commit, with the one that started the run pushed
+          # over, as the one itself with the times off; nothing is written
+          # either way.
+          # Every line is checked for its shape first, and a pull request met
+          # twice counts once: the pages of the listing are asked for one after
+          # the other, and one opened in the meantime moves them on by one, so
+          # that the last of a page is the first of the next. A line not
+          # understood is neither "another pull request" nor "none found": taken
+          # for either, it would leave a green run that wrote to the wrong pull
+          # request, or to none.
           classify() {
-          local number state merged oid ref owner name closed opened listed=0 place
-          local numbers=() states=() with_head=() unnamed=()
+          local number state merged oid ref owner name closed opened listed=0 place shaped seen=""
+          local numbers=() states=() with_head=() unnamed=() rivals=()
           while IFS=$sep read -r number state merged oid ref owner name closed opened; do
           [ -n "$number" ] || continue
           shaped=yes
@@ -120,16 +144,28 @@ jobs:
           echo "::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened"
           return 1
           fi
+          case " $seen" in *" $number "*) continue ;; esac
+          seen="$seen$number "
           listed=$((listed + 1))
           [ "$ref" = "$branch" ] || continue
           if [ "$place" = named ] && [ "$(lower "$owner")/$(lower "$name")" != "$(lower "$head_repo")" ]; then continue; fi
-          [[ "$(stamp "$opened")" > "$(stamp "$created")" ]] && continue
+          if [[ "$(stamp "$opened")" > "$(stamp "$created")" ]]; then
+          if [ "$state" = open ] && [ "$oid" = "$HEAD_SHA" ]; then rivals+=("$number"); fi
+          continue
+          fi
           if [ "$state" != open ] && [[ "$(stamp "$closed")" < "$(stamp "$created")" ]]; then continue; fi
           numbers+=("$number")
           states+=("$state")
           if [ "$oid" = "$HEAD_SHA" ]; then with_head+=("$number"); fi
           if [ "$place" = none ]; then unnamed+=("$number"); fi
           done <<< "$rows"
+          # Rivals are counted where two or more are found anyway, and with the one
+          # candidate that would be written to: two may be the one then.
+          if [ "${#numbers[@]}" -gt 1 ] \
+            || { [ "${states[0]}" = open ] && [ "${#with_head[@]}" = 1 ] && [ "${#unnamed[@]}" = 0 ]; }; then
+          numbers+=("${rivals[@]}")
+          with_head+=("${rivals[@]}")
+          fi
           if [ "${#numbers[@]}" -gt 1 ]; then
           all=$(printf '%s\n' "${numbers[@]}" | sort -n | paste -sd, -)
           heads=$(printf '%s\n' "${with_head[@]}" | sort -n | paste -sd, -)
@@ -146,8 +182,8 @@ jobs:
           }
           # Lists the pull requests whose head is the branch the run was on,
           # in the repository the run's head is in: open, closed and merged
-          # alike, from a fork or from a branch of this repository, and from
-          # a branch that is gone since. Nothing else says which pull
+          # alike, from a fork or from a branch of this repository, and from a
+          # branch that is gone since. Nothing else says which pull
           # requests from a fork are on that branch. A run names the pull
           # request that started it only for one from a branch of this
           # repository. Not the search for the head commit: it left a pull
@@ -159,10 +195,16 @@ jobs:
           # Asked once: none found is the usual answer once the author pushed
           # again — the head has moved on, and that push starts a run of its
           # own — and a listing that failed fails this step, for it must not
-          # read as "no pull request".
+          # read as "no pull request". A page that is not a list fails it the
+          # same way: read as an empty one, it would end the listing there.
           rows=$(gh api -X GET "repos/$REPO/pulls" -f "head=${head_repo%%/*}:$branch" -f state=all -f per_page=100 \
             --paginate \
-            --jq '.[] | [.number, .state, (if .merged_at != null then "yes" else "no" end), .head.sha, (.head.ref // ""), (.head.repo.owner.login // ""), (.head.repo.name // ""), (.closed_at // ""), (.created_at // "")] | map(tostring) | join("\u001f")') \
+            --jq 'def text: if type == "string" then . elif . == null then "" else error("not a string") end;
+          if type != "array" then error("not an array") else .[] end
+          | [(.number | if type == "number" and (. == floor) then tostring else error("not a whole number") end),
+          (.state | text), ((.merged_at | text) as $merged | if $merged == "" then "no" else "yes" end),
+          (.head.sha | text), (.head.ref | text), (.head.repo.owner.login | text), (.head.repo.name | text),
+          (.closed_at | text), (.created_at | text)] | join("\u001f")') \
             || { echo "::error::could not list the pull requests whose head is the branch the run was on"; exit 1; }
           classify
           PR=
@@ -170,7 +212,7 @@ jobs:
           number:*) PR=${found#number:} ;;
           several:*) both=${found#several:}; all=${both%%:*}; heads=${both#*:}
           if [ -n "$heads" ]; then heads=" #${heads//,/, #}"; else heads=" none"; fi
-          echo "several pull requests were open on the branch the run was on when the run was created: #${all//,/, #} — with the head commit of the run now:$heads. Nothing tells which one started it, nothing to recommend" ;;
+          echo "several pull requests on the branch the run was on may be the one that started the run: #${all//,/, #} — with the head commit of the run now:$heads. Nothing tells which one did, nothing to recommend" ;;
           closed:*) echo "the pull request with the head commit of the run on the branch the run was on (#${found#closed:}) was open when the run was created and is closed since: nothing to recommend" ;;
           unknown:*) echo "the pull request with the head commit of the run on the branch the run was on (#${found#unknown:}) does not say which repository its head is in: nothing to recommend" ;;
           none:*) echo "no pull request that was open when the run was created has the head commit of the run now, on the branch the run was on, among the ${found#none:} the listing listed: nothing to recommend" ;;

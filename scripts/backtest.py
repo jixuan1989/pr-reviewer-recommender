@@ -5,18 +5,23 @@ actually reviewed them.
   python scripts/backtest.py --owner apache --name tsfile \
       --repo /path/to/repos/tsfile --max-prs 50 [--before 2026-11-25T00:00:00Z]
 
-Sample (defined so a run can be repeated): among the `--scan-prs` most recently
-updated merged PRs before `--before` (default: now), the PRs that received a
-review from a human other than their author, newest first, up to `--max-prs`.
-Ground truth = those reviewers.
+Sample: among the `--scan-prs` most recently updated merged PRs that were last
+updated before `--before` (default: now), the PRs that received a review from
+a human other than their author, newest first, up to `--max-prs`. Ground truth
+= those reviewers. `--before` does not fix the sample for good: a PR of it
+that is touched afterwards — a comment, a label — is updated later than that,
+and the next run with the same `--before` leaves it out and takes another in.
 
 The clone must be up to date: history is read at each PR's creation time, so
 a clone older than a PR starves it of history. PRs newer than the clone's HEAD
 are skipped and counted.
 
 The commit history and the review records are cut off at the moment each PR
-was opened, by timestamps. Four things are not as of that moment, and each
-makes the numbers look a little better than the action would do:
+was opened, by timestamps — to the second, the boundary included: a review
+submitted in that second counts, and so does a commit made in it. Four things
+are not as of that moment. How far each moves the numbers from what the action
+would do was not measured, and the first and the third can move a real reviewer
+down the ranking as well as up:
 
 * a PR is scored on the files it has once merged, not on those it had when it
   was opened, and the reviews of the other PRs are filed under those final
@@ -29,12 +34,15 @@ makes the numbers look a little better than the action would do:
 * the sample holds only PRs that were merged and were reviewed by someone
   other than their author, which was not known when they were opened.
 
-Scoring is the action's with four differences: the map from commit authors to
+Scoring is the action's with six differences: the map from commit authors to
 GitHub accounts is the one of the whole sample, as said; the workload signal
 (pending reviews at that moment) is not reconstructed; the module map and the
 dependency graph are read from the clone's HEAD, not from the commit the PR was
-proposed against; and the history of every PR is read from the clone's default
-branch, those proposed against another branch included.
+proposed against; the history of every PR is read from the clone's default
+branch, those proposed against another branch included; the review records are
+those of the `--scan-prs` merged PRs scanned, where the action takes them from
+the latest 100 merged PRs; and the scan that maps commit authors to accounts
+goes up to `--max-commits` commits, where the action's goes up to 3,000.
 
 What goes by dates has one limit: a commit that reached the base branch by a
 merge, and was not rewritten on the way, counts from the day it was written,
@@ -112,7 +120,8 @@ def main() -> int:
     ap.add_argument("--scan-prs", type=int, default=100, help="merged PRs scanned for the sample and used as review corpus")
     ap.add_argument("--max-prs", type=int, default=50, help="PRs evaluated at most")
     ap.add_argument("--top", type=int, default=3)
-    ap.add_argument("--before", default=None, help="ISO timestamp the sample is frozen at (default: now)")
+    ap.add_argument("--before", default=None,
+                    help="ISO timestamp: only merged PRs last updated before it are scanned (default: now)")
     ap.add_argument("--max-commits", type=int, default=20000, help="identity scan limit")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()

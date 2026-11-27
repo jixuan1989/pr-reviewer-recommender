@@ -86,6 +86,12 @@ class FakeGitHub:
         # Not for the listing with a window that the identity scan makes, which
         # asks by a commit's SHA as well.
         self.on_tip = None
+        # Called before each page of the listing of the pull requests is cut: a
+        # test changes the listing here, as one changes while its pages are read.
+        self.on_listing_page = None
+        # What a page of that listing answers instead of the pull requests: any
+        # JSON, for a page that comes back well and is not a list.
+        self.listing_as: dict[int, object] = {}
         # failure scripts
         self.reject_reviewers: dict[str, int] = {}      # login -> HTTP status
         self.comment_status = 200
@@ -217,6 +223,11 @@ class FakeGitHub:
         return 200, chunk, link
 
     def _open_prs(self, m, parsed, query, body):
+        if self.on_listing_page:
+            self.on_listing_page(int((query.get("page") or ["1"])[0]))
+        page = int((query.get("page") or ["1"])[0])
+        if page in self.listing_as:
+            return 200, self.listing_as[page], ""
         chunk, link = self._page(self.open_prs, parsed, query)
         return 200, chunk, link
 

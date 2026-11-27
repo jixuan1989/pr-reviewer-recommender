@@ -117,7 +117,8 @@ def main() -> int:
     ap.add_argument("--repo-spec", action="append", required=True, help="name=/path/to/clone")
     ap.add_argument("--owner", default="apache")
     ap.add_argument("--scan-prs", type=int, default=100)
-    ap.add_argument("--before", default=None, help="ISO timestamp the sample is frozen at (default: now)")
+    ap.add_argument("--before", default=None,
+                    help="ISO timestamp: only merged PRs last updated before it are scanned (default: now)")
     args = ap.parse_args()
 
     repos = [prepare(s, args.owner, args.scan_prs, args.before) for s in args.repo_spec]
