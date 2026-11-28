@@ -37,11 +37,16 @@ included; the reviews come from the 200 merged PRs that were scanned, where the
 action takes them from the latest 100 (with 100, tsfile's sample is 16 PRs:
 `DESIGN.md` §7); and the scan that maps commit authors to accounts goes up to
 20,000 commits, where the action's goes up to 3,000. The files of each PR are
-as many as GitHub lists in both: where it counts more than the hundred that one
-GraphQL answer holds, the REST list is paged through (`fetch_merged_prs`) and
-the longer of the two kept. GitHub's documentation gives 3000 as the most that
-list holds, and a list still short of the count is used as it is: a PR with
-files missing counts for fewer modules than it touched. Going by
+as many as GitHub lists in the backtest: where it counts more than the hundred
+that one GraphQL answer holds, the REST list is paged through
+(`fetch_merged_prs`) and the longer of the two kept. GitHub's documentation
+gives 3000 as the most that list holds, and a list still short of the count is
+used as it is: a PR with files missing counts for fewer modules than it
+touched. The action reads the files of the PR it is run for through the REST
+list alone, and reads them again while that list is short of the count: short
+on the fifth reading and not empty, it is used as it is, and the comment says
+so; empty on the fifth, the run fails — where the backtest would have scored
+the PR on what GraphQL listed. Going by
 dates has one limit: a commit that reached the base branch by a merge, on a
 branch that was not rewritten since, counts from the day it was written, which
 is before the day it became visible in that branch; a commit squashed or
@@ -345,8 +350,9 @@ jobs:
           }
           # A branch name as git allows one (git check-ref-format): no blank,
           # none of ~ ^ : ? * [ \, no "..", no "@{", no part that starts with a
-          # dot or ends in ".lock", no slash at either end nor two in a row, not
-          # "@", and not ending in a dot. Nor a control character, which the jq
+          # dot or ends in ".lock", no slash at either end nor two in a row, and
+          # not ending in a dot ("@" alone is one: refs/heads/@ is a name git
+          # allows). Nor a control character, which the jq
           # filters below refuse in every field before this is asked. (The
           # blank is spelled out: a class such as [:space:] takes in other
           # characters as well in some locales, which git allows.) A name that
@@ -355,7 +361,7 @@ jobs:
           # would leave the pull request out as one of another branch.
           ref_ok() {
           case $1 in
-          ''|*' '*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;
+          ''|*' '*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*) return 1 ;;
           esac
           }
           owner_re='^[A-Za-z0-9_-]+$'      # what an account's login is made of (_ in those of managed users)
@@ -866,8 +872,12 @@ What this form does not cover:
   candidate nor a rival, and the other is written to. The PR that started the
   run is owed nothing, being closed. The other is open at the run's commit,
   which a run of its own comes for as well — for its opening, or for the push
-  of that commit — and the two recommend the same: one comment, edited in
-  place, and nobody asked twice. The rule above is not made stricter for it.
+  of that commit — and the two recommend for the same files: one comment,
+  edited in place, and nobody asked twice. Not always the same people: the
+  other's own run may have ended without writing, on a listing it could not
+  settle, and two runs read the rest of what a recommendation is made of — the
+  reviews waiting elsewhere, the merged PRs — at different moments. The rule
+  above is not made stricter for it.
   In the replay, every closed PR was taken for one that started a run at the
   commit another PR on its branch has now — for each such PR whose commit is
   not its own now — with the run made 1, 5 or 60 seconds after it was closed,
@@ -983,9 +993,16 @@ event ("Inputs").
   the right to carry it out be gone since — so whether it landed is looked up
   then too: found, the write is taken as done; not found, the run fails on the
   failure that left it open. Can the comments not be read at such a moment,
-  the job fails: better a red run than two comments. A review request is not
-  repeated blind either, on the same lines (the item that begins "A review
-  request is not repeated blind").
+  the job fails: better a red run than two comments. Before a comment is sent
+  again after the wait, and before another comment of this action's is
+  edited, or a new one posted, after the one to be edited was found gone, the
+  PR is read again: closed, a draft, at another head or on another branch by
+  then, the recommendation is not written; where a request of the run holds a
+  place, the comment that says the run stopped is, and the log says whether
+  the try before may have landed all the same. Not to be read then, the PR
+  is not written to again, and the job fails. A review request is not repeated
+  blind either, on the same lines (the item that begins "A review request is
+  not repeated blind").
 - Reviewers are requested **before** the comment is written, and the comment reports
   what actually happened. GitHub refuses a request for someone who is not a
   collaborator of the repository (HTTP 422); the comment then says who could not be
@@ -998,10 +1015,14 @@ event ("Inputs").
   each try that follows, and after a try that is refused when an earlier one
   got no answer. Before that try is sent the PR itself is read again as well:
   closed, a draft again, pushed over, or made to target another branch in
-  those seconds, no more is requested on this run and no comment is posted
-  (the item that begins "A request takes time"). That reading has the PR's
-  list of requested reviewers too: the person on it, the request counts as
-  made, and is not sent again. On the list, the request
+  those seconds, no more is requested on this run and the recommendation is
+  not posted (the item that begins "A request takes time"). That reading has
+  the PR's list of requested reviewers too: the person on it, the request
+  counts as made, and is not sent again. Requests seen on it since — of an
+  earlier run, say, that could not confirm them, or a review since by one of
+  those, read first while any is not seen — may by then take the `top-n`
+  places: the request is then not sent again, and holds its place as one not
+  known to have landed, for it may have. On the list, the request
   counts as made, and the log says that the
   answer did not confirm it. Not on it, the reviews are read before the
   request is sent again: GitHub takes a reviewer off the list as soon as they
@@ -1059,7 +1080,10 @@ event ("Inputs").
   failed before its comment was up: the next run finds them on the PR's list,
   and they do not count towards `top-n` then, so a PR can come to have more
   than `top-n` reviewers asked for by this action, one more for each person
-  such a run asked. The other way round, a
+  such a run asked. A run that stops because the PR changed is not such a
+  run: it posts the record (next item). A request of this run that it could
+  not confirm, and that a later reading of the PR in the same run shows on
+  its list, is taken as made, and the comment says so. The other way round, a
   reviewer whose request could not be confirmed holds a place while the comment
   is up, landed or not, and may be asked once more when a later run finds
   nothing left of the request.
@@ -1069,15 +1093,27 @@ event ("Inputs").
   the last reading before the request. The PR is read once more before a
   request that is sent again after a wait, and once more before the comment,
   which reports on the requests: a run that asked for nobody reads nothing
-  more there. Closed, or a draft again, by then: the run ends
-  there, with nothing more requested and no comment, and exit 0 — as for a PR
-  found closed at the start. At another head, or made to target another
-  branch: the same, and exit 1, with a message that says what changed. The
-  reviewers were chosen for the PR as it was read, and a request cannot be
-  taken back. The people asked for before are on the PR's list, and the next
-  run finds them there; the log names them, and those whose request it could
-  not confirm. A push starts a run of its own, which recommends for the new
-  head. A change of the base branch starts none: the job is to be run again by
+  more there. Where an earlier run's request is still not to be seen, who has
+  submitted a review is read again first: a review takes the reviewer off the
+  list. Closed, or a draft again, by then: the run ends
+  there, with nothing more requested and no recommendation, and exit 0 — as
+  for a PR found closed at the start. At another head, or made to target
+  another branch: the same, and exit 1, with a message that says what
+  changed. The reviewers were chosen for the PR as it was read, and a request
+  cannot be taken back. In place of the recommendation, a comment is posted
+  that says the run stopped, names those asked for on it — without an @: the
+  request told them — and those whose request it could not confirm, and ends
+  with the record: without it, the next run would not count their places, and
+  could ask `top-n` more. Where no request of the run holds a place (each was
+  refused), nothing is posted. A push starts a run of its own, which
+  recommends for the new head, and edits that comment in place. That run
+  starts with the push and may write first: so the comments are listed again
+  before that comment is written, and one of this action's that another run
+  wrote since this run listed them is not written over — the log names those
+  asked instead. Should the run of the new head list the comments before that
+  comment is up and write after it, the places of the run that stopped are on
+  no record, as for a run that failed before its comment. A change of
+  the base branch starts none: the job is to be run again by
   hand. The tip of the base branch is not compared at these readings: on a
   busy branch it moves every few minutes, and stopped for every move a run
   would fail as a rule. Should the PR not be readable at such a moment, the
@@ -1495,6 +1531,23 @@ Not run on GitHub so far:
   errors in it, on a field of the PR in another shape than the API's, on an
   empty list of files where GitHub counts files, and on a number given that is
   not the PR of the event; and a PR closed or merged whose branch is gone.
+  Nor anything changed after `b993847`: the list of files read again while it
+  is shorter than GitHub's count, and the comment's line on a PR scored on
+  fewer files than GitHub counts; the failure on an object of the answer in
+  another shape; who has reviewed read before the PR between requests; a
+  request found on the PR's list by the reading before it was to be sent
+  again; a request of an earlier run seen at a later reading; the lookup
+  step's checks of a branch name, of an owner and a repository name, of a
+  closing time before the opening, and of control characters — a branch named
+  `@`, which git allows and the step takes since 2026-11-28, among them; the
+  comment of a run that stopped once it had requested a review; the places
+  counted before a request is sent again; a request of the run taken as made
+  once the PR's list shows it; the reviews read again before the comment while
+  a request of an earlier run is not seen; the PR read again before the
+  comment is sent again or written in place of one gone; the failure on a
+  page of reviews or a list of requested reviewers in another shape than the
+  API's; and two branches told apart by a blank git allows at the end of a
+  name (U+00A0, say).
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by

@@ -243,8 +243,9 @@ LOOKUP_SCRIPT = [
     "}",
     "# A branch name as git allows one (git check-ref-format): no blank,",
     "# none of ~ ^ : ? * [ \\, no \"..\", no \"@{\", no part that starts with a",
-    "# dot or ends in \".lock\", no slash at either end nor two in a row, not",
-    "# \"@\", and not ending in a dot. Nor a control character, which the jq",
+    "# dot or ends in \".lock\", no slash at either end nor two in a row, and",
+    "# not ending in a dot (\"@\" alone is one: refs/heads/@ is a name git",
+    "# allows). Nor a control character, which the jq",
     "# filters below refuse in every field before this is asked. (The",
     "# blank is spelled out: a class such as [:space:] takes in other",
     "# characters as well in some locales, which git allows.) A name that",
@@ -253,7 +254,7 @@ LOOKUP_SCRIPT = [
     "# would leave the pull request out as one of another branch.",
     "ref_ok() {",
     "case $1 in",
-    "''|*' '*|*[~^:?*\\\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;",
+    "''|*' '*|*[~^:?*\\\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*) return 1 ;;",
     "esac",
     "}",
     "owner_re='^[A-Za-z0-9_-]+$'      # what an account's login is made of (_ in those of managed users)",
@@ -705,6 +706,8 @@ def test_lookup_reads_the_run_first_and_then_lists_by_its_head(tmp_path, stand_i
     ("x", "acme/widgets"),                          # from a branch of this repository
     ("Feature/X", "Some-One/My.Fork_2"),
     ("x", "some_one_acme/fork"),                    # the login of a managed user has an underscore
+    ("@", "someone/fork"),                          # refs/heads/@ is a name git allows
+    ("feature/x\u00a0", "someone/fork"),            # a blank that is not a space, at the end: git allows it
 ])
 def test_lookup_asks_for_the_head_the_run_names(tmp_path, stand_in, branch, repo):
     """The head asked for is the owner of the repository the run's head is in,
@@ -993,7 +996,6 @@ def test_lookup_reads_times_that_are_in_the_calendar(tmp_path, stand_in, created
     _run_row(branch=".feature"),
     _run_row(branch="feature@{1}"),
     _run_row(branch="feature~1"),
-    _run_row(branch="@"),
     _run_row(created=""),                                # no creation time: closed ones could not be told apart
     _run_row(created="2026-11-26 12:00:00 GMT"),
     # Of the shape of a time, and no time there is. Told apart digit by digit,

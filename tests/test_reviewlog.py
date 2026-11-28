@@ -122,7 +122,24 @@ def test_submitted_reviewers_counts_a_review_once_given_however_it_ended(monkeyp
     monkeypatch.setattr(reviewlog, "gh_json_values", api)
     assert reviewlog.submitted_reviewers("o", "n", 7) == {"alice", "bobhu"}
     assert asked == [["api", "--paginate", "repos/o/n/pulls/7/reviews",
-                      "--jq", ".[] | {login: .user.login, state}"]]
+                      "--jq", 'if type != "array" then error("not a list of reviews") '
+                              'else .[] | {login: .user.login, state} end']]
+
+
+@pytest.mark.parametrize("row", [
+    {"login": "alice"},                                   # no state
+    {"login": "alice", "state": None},
+    {"login": "alice", "state": "SOMETHING_ELSE"},        # a state the API does not document
+    {"login": 7, "state": "APPROVED"},
+    "alice",
+])
+def test_submitted_reviewers_fails_on_a_review_in_another_shape(monkeypatch, row):
+    """Passed over, a review in another shape would be one not given, and its
+    reviewer — off the list of requested reviewers for having given it — would
+    be asked again."""
+    monkeypatch.setattr(reviewlog, "gh_json_values", lambda args: [{"login": "bob", "state": "APPROVED"}, row])
+    with pytest.raises(reviewlog.GhError, match="not as the API lists one"):
+        reviewlog.submitted_reviewers("o", "n", 7)
 
 
 def test_pending_reviews_count_what_the_open_pull_requests_wait_for_over_all_pages(monkeypatch):

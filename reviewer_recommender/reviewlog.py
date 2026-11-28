@@ -361,6 +361,9 @@ def fetch_pending_reviews(owner: str, name: str, skip: int | None = None) -> dic
 # A review once given: it may have been dismissed since, by a new commit or by
 # hand, but the reviewer has seen the pull request and was told of it.
 SUBMITTED = (*REVIEW_STATES, "DISMISSED")
+# The states of a review, as GitHub's GraphQL schema lists them (PullRequestReviewState); the
+# REST description gives an example only. One of another is not read past (`submitted_reviewers`).
+KNOWN_STATES = (*SUBMITTED, "PENDING")
 
 
 def submitted_reviewers(owner: str, name: str, pr_number: int | str) -> set[str]:
@@ -371,15 +374,21 @@ def submitted_reviewers(owner: str, name: str, pr_number: int | str) -> set[str]
     GitHub takes a reviewer off the list of requested reviewers as soon as they
     submit: going by that list alone, the next push would request them again.
     """
-    rows = gh_json_values([
+    args = [
         "api", "--paginate", f"repos/{owner}/{name}/pulls/{pr_number}/reviews",
-        "--jq", ".[] | {login: .user.login, state}",
-    ])
+        "--jq", 'if type != "array" then error("not a list of reviews") else .[] | {login: .user.login, state} end',
+    ]
+    rows = gh_json_values(args)
     out = set()
     for row in rows:
-        login = (row.get("login") or "").lower()
-        if login and row.get("state") in SUBMITTED:
-            out.add(login)
+        # Read past, a review in another shape would be one not given, and
+        # its reviewer, off the list of requested reviewers for having given
+        # it, would be asked again.
+        login = row.get("login") if isinstance(row, dict) else None
+        if not isinstance(row, dict) or row.get("state") not in KNOWN_STATES or not isinstance(login, (str, type(None))):
+            raise GhError(args, f"a review of pull request {pr_number} came back as {row!r}, not as the API lists one")
+        if login and login.strip() and row["state"] in SUBMITTED:
+            out.add(login.strip().lower())
     return out
 
 

@@ -83,8 +83,9 @@ jobs:
           }
           # A branch name as git allows one (git check-ref-format): no blank,
           # none of ~ ^ : ? * [ \, no "..", no "@{", no part that starts with a
-          # dot or ends in ".lock", no slash at either end nor two in a row, not
-          # "@", and not ending in a dot. Nor a control character, which the jq
+          # dot or ends in ".lock", no slash at either end nor two in a row, and
+          # not ending in a dot ("@" alone is one: refs/heads/@ is a name git
+          # allows). Nor a control character, which the jq
           # filters below refuse in every field before this is asked. (The
           # blank is spelled out: a class such as [:space:] takes in other
           # characters as well in some locales, which git allows.) A name that
@@ -93,7 +94,7 @@ jobs:
           # would leave the pull request out as one of another branch.
           ref_ok() {
           case $1 in
-          ''|*' '*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;
+          ''|*' '*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*) return 1 ;;
           esac
           }
           owner_re='^[A-Za-z0-9_-]+$'      # what an account's login is made of (_ in those of managed users)
