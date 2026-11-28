@@ -18,6 +18,9 @@ inputs:
       Number of the pull request. Left out, it is taken from the event
       (pull_request_target, pull_request). A workflow_run event has no
       pull_request field, so a workflow_run workflow has to pass the number.
+      On a pull_request event it has to be the event's own: the history the
+      recommendation is read from is that of the base of the pull request of
+      the event, and another number fails the action.
     required: false
     default: ''
   top-n:
@@ -76,6 +79,10 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PR_NUMBER: ${{ inputs.pull-request-number || github.event.pull_request.number }}
+        # The pull request of the event, where the event has one. The history on
+        # disk is that of its base, so the action refuses any other number given
+        # to it: it would recommend for another's branch.
+        EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
         # The branch whose commit is on disk: the PR's base branch on
         # pull_request_target, the default branch on workflow_run. The action
         # names it in the comment when it is not the branch the PR targets.

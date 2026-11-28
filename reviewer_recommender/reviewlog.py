@@ -157,6 +157,48 @@ def gh_json_values(args: list[str], retries: int = 3, cwd: str | None = None) ->
     return _json_values(gh_api(args, retries=retries, cwd=cwd), args)
 
 
+def graphql_json(args: list[str], retries: int = 3, cwd: str | None = None) -> dict:
+    """Run gh on a GraphQL query and return its answer as one object.
+
+    An answer with errors is a failure (`GhError`), as it is from REST. `gh`
+    does not make it one: on such an answer it exits 0 and prints it as it is
+    (2.88.0), with null where something was not read. Gone on with, null would
+    pass for a repository without pull requests, or a pull request without
+    comments, and a run would go on to write on the strength of that.
+
+    The error carries the status its REST answer would have had — NOT_FOUND a
+    404, FORBIDDEN a 403, RATE_LIMITED a 429 — for what the callers make of
+    that. Such an answer is not tried for again: asked once more, it comes the
+    same.
+    """
+    answer = gh_json(args, retries=retries, cwd=cwd)
+    if not isinstance(answer, dict):
+        raise GhError(args, "GraphQL answered something else than an object")
+    errors = answer.get("errors")
+    if errors:
+        if not isinstance(errors, list):
+            errors = [errors]
+        kinds = {e.get("type") for e in errors if isinstance(e, dict)}
+        status = next((status for kind, status in _GRAPHQL_STATUSES if kind in kinds), None)
+        raise GhError(args, "GraphQL answered with errors: " + "; ".join(_said(e) for e in errors), status)
+    if not isinstance(answer.get("data"), dict):
+        raise GhError(args, "GraphQL answered with no data")
+    return answer
+
+
+_GRAPHQL_STATUSES = (("NOT_FOUND", 404), ("FORBIDDEN", 403), ("RATE_LIMITED", 429))
+
+
+def _said(error) -> str:
+    """One error of a GraphQL answer in a line: its type and its message."""
+    if not isinstance(error, dict):
+        return repr(error)[:100]
+    kind, message = error.get("type"), error.get("message")
+    if kind is None:
+        return str(message) if message is not None else repr(error)[:100]
+    return f"{kind}: {message}"
+
+
 # ---------- merged PRs ----------
 
 def pr_files(owner: str, name: str, pr_number: int | str) -> list[str]:
@@ -191,7 +233,7 @@ def fetch_merged_prs(
                 "-f", f"owner={owner}", "-f", f"name={name}"]
         if cursor:
             args += ["-f", f"cursor={cursor}"]
-        data = gh_json(args)["data"]["repository"]["pullRequests"]
+        data = graphql_json(args)["data"]["repository"]["pullRequests"]
         nodes = data["nodes"]
         if updated_before is not None:
             # Newest first, so only the front of the list is cut off; paging

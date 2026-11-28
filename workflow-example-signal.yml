@@ -15,8 +15,8 @@ on:
     # reopened: one closed and opened again is recommended for as on opening.
 
 # The definition that runs is taken from the pull request, so the PR that
-# triggers it may have changed this file. It therefore gets nothing: no token,
-# no checkout, and one echo. Its only purpose is to complete.
+# triggers it may have changed this file. It therefore asks for nothing: no
+# permission, no checkout, and one echo. Its only purpose is to complete.
 permissions: {}
 
 jobs:

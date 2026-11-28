@@ -220,6 +220,27 @@ LOOKUP_SCRIPT = [
     "# names neither the owner nor the repository of its head.",
     "sep=$'\\x1f'",
     "time_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'",
+    "stamp() { local d=${1//[^0-9]/}; echo \"${d:0:14}\"; }",
+    "lower() { printf '%s' \"$1\" | tr '[:upper:]' '[:lower:]'; }",
+    "# Times are told apart digit by digit, as numbers are, and that puts two",
+    "# in order only where both are times there are. So each is asked to be in",
+    "# the calendar as well: the month, the day — February's by the year —, and",
+    "# the hour, the minute and the second each within its range. Left to its",
+    "# shape alone, `2026-13-45T25:61:61Z` would pass for a time later than",
+    "# every other, and a pull request opened at it for one opened after every",
+    "# run. Asked in a condition, where its failing is seen and ends nothing.",
+    "in_calendar() {",
+    "local t=${1//[^0-9]/}",
+    "local y=$((10#${t:0:4})) m=$((10#${t:4:2})) d=$((10#${t:6:2})) days",
+    "[ \"$m\" -ge 1 ] && [ \"$m\" -le 12 ] && [ \"$d\" -ge 1 ] || return 1",
+    "[ \"${t:8:2}\" -le 23 ] && [ \"${t:10:2}\" -le 59 ] && [ \"${t:12:2}\" -le 59 ] || return 1",
+    "case $m in",
+    "2) if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then days=29; else days=28; fi ;;",
+    "4|6|9|11) days=30 ;;",
+    "*) days=31 ;;",
+    "esac",
+    "[ \"$d\" -le \"$days\" ]",
+    "}",
     "# Each field comes as the API gives it or not at all: a string as it",
     "# is, a missing one as empty, anything else makes jq fail. Written",
     "# out as text instead, a number or an object would pass for a name: a",
@@ -231,15 +252,13 @@ LOOKUP_SCRIPT = [
     "IFS=$sep read -r run_sha branch head_repo created <<< \"$run\" || true",
     "if [[ \"$run_sha\" != \"$HEAD_SHA\" || -z \"$branch\" ]] \\",
     "|| [[ ! \"$head_repo\" =~ ^[^/]+/[^/]+$ ]] \\",
-    "|| [[ ! \"$created\" =~ $time_re ]]; then",
+    "|| [[ ! \"$created\" =~ $time_re ]] || ! in_calendar \"$created\"; then",
     "# The repository of the head has to be an owner and a name, and",
     "# nothing more: the listing below is asked for by that owner.",
     "# Said with blanks where the separators were, which the log would not show.",
     "echo \"::error::run $RUN_ID does not say what it ran on; the API answered: ${run//$sep/ }\"",
     "exit 1",
     "fi",
-    "stamp() { local d=${1//[^0-9]/}; echo \"${d:0:14}\"; }",
-    "lower() { printf '%s' \"$1\" | tr '[:upper:]' '[:lower:]'; }",
     "# Says which pull request started the run, from what the listing",
     "# lists. It was started by a pull request that was open, on the branch",
     "# the run was on, when the run was created. Of the pull requests on",
@@ -257,31 +276,36 @@ LOOKUP_SCRIPT = [
     "# than one: nothing tells which. None with the head commit of the run:",
     "# nothing to recommend, as the one that started it was pushed to since.",
     "# The times are not trusted altogether, though. They come from",
-    "# another place than the run's own, each to the second: the pull",
-    "# request that started the run may be put after it, and the one",
-    "# candidate left may be another. So one put after the run, by its",
-    "# time, that is open now and has the head commit of the run now is",
-    "# kept as a rival, and with one candidate that would be written to",
-    "# there are two, and nothing is written. A rival closed since is no",
-    "# rival: were it the one, there is nothing to recommend for it. One",
-    "# put before the run by its closing time is no rival either: were it",
-    "# the one, it was open when the run was created and is closed since,",
-    "# and for its closing to be put before the run the times would be off",
-    "# by more than the time from the run's creation to it. Alone, a rival",
-    "# is no candidate: as like a later pull request on a branch brought",
-    "# back to the run's commit, with the one that started the run pushed",
-    "# over, as the one itself with the times off; nothing is written",
-    "# either way.",
+    "# another place than the run's own, each to the second, and the pull",
+    "# request that started the run may be put on the wrong side of the",
+    "# run's creation by them: opened a moment before the run was created,",
+    "# it is put after; closed a moment after, it is put before. Left out",
+    "# then, the one candidate left may be another, which is written to.",
+    "# So one left out by its times is kept as a rival. One put after the",
+    "# run by its opening time is one whatever its state and its head now:",
+    "# closed since, it may well be the one. One put before the run by its",
+    "# closing time is one only with the head commit of the run now: were",
+    "# it the one, it was open when the run was created and was closed",
+    "# right after, before anything was pushed. Were every one closed on a",
+    "# branch before a run a rival, nothing would be written to on a branch",
+    "# used before. Where there are two candidates or more, or the one",
+    "# candidate that would be written to, a rival makes it that there may",
+    "# be two, and nothing is written. Alone, a rival is no candidate: as",
+    "# like a later pull request on a branch brought back to the run's",
+    "# commit, with the one that started the run pushed over, as the one",
+    "# itself with the times off; nothing is written either way.",
     "# Every line is checked for its shape first, and a pull request met",
     "# twice counts once: the pages of the listing are asked for one after",
     "# the other, and one opened in the meantime moves them on by one, so",
-    "# that the last of a page is the first of the next. A line not",
-    "# understood is neither \"another pull request\" nor \"none found\": taken",
-    "# for either, it would leave a green run that wrote to the wrong pull",
-    "# request, or to none.",
+    "# that the last of a page is the first of the next. Met twice and said",
+    "# two ways — pushed to, or closed, between the two pages —, the step",
+    "# fails: either line may be the one that keeps a pull request from",
+    "# being written to. A line not understood is neither \"another pull",
+    "# request\" nor \"none found\": taken for either, it would leave a green",
+    "# run that wrote to the wrong pull request, or to none.",
     "classify() {",
-    "local number state merged oid ref owner name closed opened listed=0 place shaped seen=\"\"",
-    "local numbers=() states=() with_head=() unnamed=() rivals=()",
+    "local number state merged oid ref owner name closed opened listed=0 place shaped seen=\"\" line met same one",
+    "local numbers=() states=() with_head=() unnamed=() rivals=() rival_heads=() earlier=()",
     "while IFS=$sep read -r number state merged oid ref owner name closed opened; do",
     "[ -n \"$number\" ] || continue",
     "shaped=yes",
@@ -290,7 +314,7 @@ LOOKUP_SCRIPT = [
     "[[ \"$merged\" =~ ^(yes|no)$ ]] || shaped=no",
     "[[ \"$oid\" =~ ^[0-9a-f]{40}$ ]] || shaped=no",
     "[ -n \"$ref\" ] || shaped=no",
-    "[[ \"$opened\" =~ $time_re ]] || shaped=no",
+    "[[ \"$opened\" =~ $time_re ]] && in_calendar \"$opened\" || shaped=no",
     "if [ -n \"$owner\" ] && [ -n \"$name\" ]; then place=named",
     "elif [ -z \"$owner\" ] && [ -z \"$name\" ]; then place=none",
     "else shaped=no; place=none",
@@ -298,22 +322,40 @@ LOOKUP_SCRIPT = [
     "if [ \"$state\" = open ]; then",
     "if [ \"$merged\" != no ] || [ -n \"$closed\" ]; then shaped=no; fi",
     "else",
-    "[[ \"$closed\" =~ $time_re ]] || shaped=no",
+    "[[ \"$closed\" =~ $time_re ]] && in_calendar \"$closed\" || shaped=no",
     "fi",
     "if [ \"$shaped\" = no ]; then",
     "echo \"::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened\"",
     "return 1",
     "fi",
-    "case \" $seen\" in *\" $number \"*) continue ;; esac",
+    "line=\"$number$sep$state$sep$merged$sep$oid$sep$ref$sep$owner$sep$name$sep$closed$sep$opened\"",
+    "case \" $seen\" in *\" $number \"*)",
+    "met=\"\"; same=no",
+    "for one in \"${earlier[@]}\"; do",
+    "case \"$one\" in",
+    "\"$number\"$sep*) met=$one; if [ \"$one\" = \"$line\" ]; then same=yes; fi; break ;;",
+    "esac",
+    "done",
+    "if [ \"$same\" != yes ]; then",
+    "echo \"::error::the listing answers two ways of one pull request: ${met//$sep/ } — and: ${line//$sep/ }\"",
+    "return 1",
+    "fi",
+    "continue ;;",
+    "esac",
     "seen=\"$seen$number \"",
+    "earlier+=(\"$line\")",
     "listed=$((listed + 1))",
     "[ \"$ref\" = \"$branch\" ] || continue",
     "if [ \"$place\" = named ] && [ \"$(lower \"$owner\")/$(lower \"$name\")\" != \"$(lower \"$head_repo\")\" ]; then continue; fi",
     "if [[ \"$(stamp \"$opened\")\" > \"$(stamp \"$created\")\" ]]; then",
-    "if [ \"$state\" = open ] && [ \"$oid\" = \"$HEAD_SHA\" ]; then rivals+=(\"$number\"); fi",
+    "rivals+=(\"$number\")",
+    "if [ \"$oid\" = \"$HEAD_SHA\" ]; then rival_heads+=(\"$number\"); fi",
     "continue",
     "fi",
-    "if [ \"$state\" != open ] && [[ \"$(stamp \"$closed\")\" < \"$(stamp \"$created\")\" ]]; then continue; fi",
+    "if [ \"$state\" != open ] && [[ \"$(stamp \"$closed\")\" < \"$(stamp \"$created\")\" ]]; then",
+    "if [ \"$oid\" = \"$HEAD_SHA\" ]; then rivals+=(\"$number\"); rival_heads+=(\"$number\"); fi",
+    "continue",
+    "fi",
     "numbers+=(\"$number\")",
     "states+=(\"$state\")",
     "if [ \"$oid\" = \"$HEAD_SHA\" ]; then with_head+=(\"$number\"); fi",
@@ -324,7 +366,7 @@ LOOKUP_SCRIPT = [
     "if [ \"${#numbers[@]}\" -gt 1 ] \\",
     "|| { [ \"${states[0]}\" = open ] && [ \"${#with_head[@]}\" = 1 ] && [ \"${#unnamed[@]}\" = 0 ]; }; then",
     "numbers+=(\"${rivals[@]}\")",
-    "with_head+=(\"${rivals[@]}\")",
+    "with_head+=(\"${rival_heads[@]}\")",
     "fi",
     "if [ \"${#numbers[@]}\" -gt 1 ]; then",
     "all=$(printf '%s\\n' \"${numbers[@]}\" | sort -n | paste -sd, -)",
@@ -346,12 +388,17 @@ LOOKUP_SCRIPT = [
     "# branch that is gone since. Nothing else says which pull",
     "# requests from a fork are on that branch. A run names the pull",
     "# request that started it only for one from a branch of this",
-    "# repository. Not the search for the head commit: it left a pull",
-    "# request from a fork out now and then — of twelve closed ones",
-    "# looked at on 2026-11-26, one; of twelve in each of two",
-    "# repositories a day later, none — and one left out is one",
-    "# candidate the fewer. The one that started the run gone from the",
-    "# list, another on that branch is taken for it, and written to.",
+    "# repository, not for one from a fork: of the latest 60 runs of pull",
+    "# request events in each of two repositories (2026-11-27), every one",
+    "# from a fork, none named its pull request. Not the search for the",
+    "# head commit: it left a pull request from a fork out now and then —",
+    "# of twelve closed ones looked at on 2026-11-26, one; of twelve in",
+    "# each of two repositories a day later, none — and one left out is",
+    "# one candidate the fewer. Nor, as far as seen, is one whose fork is",
+    "# gone since: of twenty-four such, every one closed, looked for by",
+    "# their head in two repositories (2026-11-27), none was on the",
+    "# listing. Were the one that started the run gone from the list,",
+    "# another on that branch is taken for it, and written to.",
     "# Asked once: none found is the usual answer once the author pushed",
     "# again — the head has moved on, and that push starts a run of its",
     "# own — and a listing that failed fails this step, for it must not",
@@ -659,30 +706,37 @@ def test_lookup_asks_for_the_head_the_run_names(tmp_path, stand_in, branch, repo
      NOT_FOUND, [CLOSED.format(number=8)]),
     (_row(42, "open", SHA, opened=LATER) + "\n" + _row(8, "closed", SHA, closed=AFTER),
      NOT_FOUND, [CLOSED.format(number=8)]),
-    # One opened after the run is left out whatever its state — with one
-    # exception. Open, and with the run's head commit now, it is a rival: the
-    # times may be off, and it the one that started the run, and the candidate
-    # another. With the one candidate that would be written to there are two
-    # then, and nothing is written.
+    # One opened after the run is left out whatever its state — and kept as a
+    # rival. The times are not trusted altogether: the one that started the run
+    # may be put after the run by its opening time — opened in the second the
+    # run was made, the two times from two places — and closed since. Left out,
+    # the other candidate would be written to. So a rival whatever its state
+    # and its head now: with the one candidate that would be written to there
+    # are two then, and nothing is written.
     (_row(7, "open", SHA, opened=LATER) + "\n" + _row(42, "open", SHA),
      NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #7, #42")]),
     (_row(42, "open", SHA) + "\n" + _row(7, "open", SHA, opened=LATER),
      NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #7, #42")]),
-    # Not a rival closed since — nothing would be recommended for it, were it
-    # the one — nor without the head commit, nor on another branch, nor from
-    # another repository.
-    (_row(42, "open", SHA) + "\n" + _row(7, "closed", SHA, closed=AFTER, opened=LATER), "number=42\n", []),
-    (_row(42, "open", SHA) + "\n" + _row(7, "closed", SHA, merged="yes", closed=LATER, opened=LATER), "number=42\n", []),
-    (_row(42, "open", SHA) + "\n" + _row(7, "open", OTHER, opened=LATER), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(7, "closed", SHA, closed=AFTER, opened=LATER),
+     NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #7, #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(7, "closed", SHA, merged="yes", closed=LATER, opened=LATER),
+     NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #7, #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(7, "open", OTHER, opened=LATER),
+     NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(7, "closed", OTHER, merged="yes", closed=LATER, opened=LATER),
+     NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #42")]),
+    # Not a rival from another branch, nor from another repository.
     (_row(42, "open", SHA) + "\n" + _row(7, "open", SHA, opened=LATER, branch="feature/y"), "number=42\n", []),
     (_row(42, "open", SHA) + "\n" + _row(7, "open", SHA, opened=LATER, repo="other/fork"), "number=42\n", []),
     # A rival whose fork is gone may be the one's, as a candidate may.
     (_row(42, "open", SHA) + "\n" + _row(7, "open", SHA, opened=LATER, repo="/"),
      NOT_FOUND, [SEVERAL.format(all="7, #42", heads=" #7, #42")]),
-    # A rival is counted where there are two candidates anyway, and is named
+    # Rivals are counted where there are two candidates anyway, and are named
     # with the rest.
     (_row(8, "open", OTHER) + "\n" + _row(42, "open", SHA) + "\n" + _row(7, "open", SHA, opened=LATER),
      NOT_FOUND, [SEVERAL.format(all="7, #8, #42", heads=" #7, #42")]),
+    (_row(8, "open", OTHER) + "\n" + _row(42, "open", SHA) + "\n" + _row(7, "open", OTHER, opened=LATER),
+     NOT_FOUND, [SEVERAL.format(all="7, #8, #42", heads=" #42")]),
     # … and where the one candidate would be written to, and nowhere else: the
     # one closed since, or whose fork is gone, or without the head commit of the
     # run now, is not written to whatever a rival says.
@@ -691,12 +745,29 @@ def test_lookup_asks_for_the_head_the_run_names(tmp_path, stand_in, branch, repo
     (_row(7, "closed", SHA, repo="/", closed=AFTER) + "\n" + _row(42, "open", SHA, opened=LATER),
      NOT_FOUND, [UNKNOWN.format(number=7)]),
     (_row(42, "open", OTHER) + "\n" + _row(7, "open", SHA, opened=LATER), NOT_FOUND, [NONE.format(listed=2)]),
-    # One closed before the run was created was not open to start it — on the
-    # same branch, with the run's head commit or without.
-    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, closed=BEFORE), "number=42\n", []),
-    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, merged="yes", closed="2026-11-25T12:00:01Z"), "number=42\n", []),
+    # One closed before the run was created was not open to start it — with
+    # one exception, on the same ground. The one that started the run may be
+    # put before it by its closing time: closed a moment after the run was
+    # made, before anything was pushed, it has the run's head commit still. So
+    # one closed before, with that commit now, is a rival. Without it it is
+    # not: pushed to and closed since, it is another's. Alone, a rival is no
+    # candidate, whatever it is closed with.
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, closed=BEFORE),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #8, #42")]),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, merged="yes", closed="2026-11-25T12:00:01Z"),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #8, #42")]),
     (_row(42, "open", SHA) + "\n" + _row(8, "closed", OTHER, closed=BEFORE), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, closed=BEFORE, branch="feature/y"), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, closed=BEFORE, repo="other/fork"), "number=42\n", []),
+    (_row(42, "open", SHA) + "\n" + _row(8, "closed", SHA, repo="/", closed=BEFORE),
+     NOT_FOUND, [SEVERAL.format(all="8, #42", heads=" #8, #42")]),
     (_row(8, "closed", SHA, closed=BEFORE), NOT_FOUND, [NONE.format(listed=1)]),
+    (_row(8, "closed", SHA, merged="yes", closed=BEFORE), NOT_FOUND, [NONE.format(listed=1)]),
+    # … and where the one candidate would not be written to, a rival changes
+    # nothing.
+    (_row(42, "closed", SHA, closed=AFTER) + "\n" + _row(8, "closed", SHA, closed=BEFORE),
+     NOT_FOUND, [CLOSED.format(number=42)]),
+    (_row(42, "open", OTHER) + "\n" + _row(8, "closed", SHA, closed=BEFORE), NOT_FOUND, [NONE.format(listed=2)]),
     # Another branch altogether: not counted, whatever its head and its state.
     # Blank lines are skipped.
     ("\n" + _row(7, "open", OTHER, branch="feature/y") + "\n" + _row(8, "open", SHA, branch="feature/y")
@@ -768,6 +839,99 @@ def test_lookup_takes_a_pull_request_only_when_it_is_the_one_that_started_the_ru
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("order", [(603, 604), (604, 603)])
+def test_lookup_writes_to_neither_when_the_times_put_the_one_after_the_run(tmp_path, stand_in, order):
+    """Two pull requests as two in a repository were (read on 2026-11-27): on
+    one branch, at one head commit, an older one open still, and one opened
+    five and a half hours later and closed ten seconds after that. A run is
+    made as the later one is opened — and by the times, made a second before
+    it was: they come from two places. So the one that started the run is one
+    "opened after the run". Closed since, it was left out by the rule there
+    was before, and the older one, the one candidate left, was written to. It
+    is a rival now, whatever its state: nothing is written to either."""
+    rows = {603: _row(603, "open", SHA, opened="2026-11-25T06:32:20Z"),
+            604: _row(604, "closed", SHA, closed="2026-11-26T12:00:11Z", opened="2026-11-26T12:00:01Z")}
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs="\n".join(rows[n] for n in order))
+    assert (proc.returncode, output) == (0, NOT_FOUND) and argv == [RUN_ARGV, LIST_ARGV]
+    assert _said(proc) == [SEVERAL.format(all="603, #604", heads=" #603, #604")] and proc.stderr == ""
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_lookup_writes_to_neither_when_one_closed_before_the_run_has_its_head_commit_still(tmp_path, stand_in):
+    """What the rule costs, on the same two. A run made by the older one six
+    hours on: it is the one that started it, and nothing is written to it. The
+    later one is closed before the run, at the head commit of the run still —
+    as the one would be were the times off, closed right after it started the
+    run and before anything was pushed. Nothing tells the two apart."""
+    rows = (_row(603, "open", SHA, opened="2026-11-25T06:32:20Z") + "\n"
+            + _row(604, "closed", SHA, closed="2026-11-26T12:00:11Z", opened="2026-11-26T12:00:01Z"))
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=rows,
+                                     run=_run_row(created="2026-11-26T18:00:00Z"))
+    assert (proc.returncode, output) == (0, NOT_FOUND) and argv == [RUN_ARGV, LIST_ARGV]
+    assert _said(proc) == [SEVERAL.format(all="603, #604", heads=" #603, #604")] and proc.stderr == ""
+
+
+TWO_WAYS = "::error::the listing answers two ways of one pull request: {met} — and: {again}"
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("met, again", [
+    # Closed between two pages — a candidate the first time, left out after —
+    # or opened again; pushed to; said since to be on another branch, or in
+    # another repository.
+    (_row(42, "open", SHA), _row(42, "closed", SHA, closed=AFTER)),
+    (_row(42, "closed", SHA, closed=AFTER), _row(42, "open", SHA)),
+    (_row(42, "open", OTHER), _row(42, "open", SHA)),
+    (_row(42, "open", SHA), _row(42, "open", SHA, branch="feature/y")),
+    (_row(42, "open", SHA), _row(42, "open", SHA, repo="someone/other-fork")),
+    (_row(42, "open", SHA, repo="/"), _row(42, "open", SHA)),
+])
+def test_lookup_fails_when_the_listing_says_two_things_of_one_pull_request(tmp_path, stand_in, met, again):
+    """The pages of the listing are asked for one after the other, and one
+    pull request can come on two. Pushed to, or closed, in between, it says
+    two things then. Either line may be the one that keeps a pull request from
+    being written to: one taken for it — the first met, or the last —, the
+    other is lost, and with it a candidate or a rival. With another pull
+    request on the branch, that is a recommendation written to the wrong one,
+    or one left out, and the run green either way. So the step fails, and says
+    both lines, with a blank where each separator was."""
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs",
+                                     prs=met + "\n" + _row(8, "open", OTHER) + "\n" + again)
+    assert proc.returncode != 0 and output == ""
+    assert _said(proc) == [TWO_WAYS.format(met=met.replace(SEP, " "), again=again.replace(SEP, " "))]
+    assert proc.stderr == "" and argv == [RUN_ARGV, LIST_ARGV]
+    assert "\x1f" not in proc.stdout
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_lookup_fails_when_a_third_page_says_another_thing_of_one_pull_request(tmp_path, stand_in):
+    """The same line on two pages is one pull request. A third that says
+    another thing of it fails the step all the same, and names the line met
+    first — not the one before it, which is the same."""
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs="\n".join([
+        _row(42, "open", SHA), _row(42, "open", SHA), _row(42, "closed", SHA, closed=AFTER)]))
+    assert proc.returncode != 0 and output == ""
+    assert _said(proc) == [TWO_WAYS.format(met=_row(42, "open", SHA).replace(SEP, " "),
+                                           again=_row(42, "closed", SHA, closed=AFTER).replace(SEP, " "))]
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("created, rows, written, said", [
+    # February's last day by the year, the last second of a day, and the day
+    # after: read as times there are.
+    ("2024-02-29T12:00:00Z", _row(42, "open", SHA, opened="2024-02-29T12:00:00Z"), "number=42\n", []),
+    ("2000-02-29T12:00:00Z", _row(42, "closed", SHA, closed="2000-02-29T12:00:01Z", opened="2000-02-28T23:59:59Z"),
+     NOT_FOUND, [CLOSED.format(number=42)]),
+    ("2026-04-30T23:59:59Z", _row(42, "open", SHA, opened="2026-04-30T23:59:59Z"), "number=42\n", []),
+    ("2026-12-31T23:59:59Z", _row(42, "open", SHA, opened="2027-01-01T00:00:00Z"), NOT_FOUND, [NONE.format(listed=1)]),
+])
+def test_lookup_reads_times_that_are_in_the_calendar(tmp_path, stand_in, created, rows, written, said):
+    proc, output, argv = _run_lookup(tmp_path, stand_in, "run,prs", prs=rows, run=_run_row(created=created))
+    assert (proc.returncode, output) == (0, written) and argv == [RUN_ARGV, LIST_ARGV]
+    assert _said(proc) == said and proc.stderr == ""
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("run", [
     _run_row(OTHER),                                     # not the commit the event named
     _run_row(repo=""),                                   # the repository of the head is not named
@@ -778,6 +942,18 @@ def test_lookup_takes_a_pull_request_only_when_it_is_the_one_that_started_the_ru
     _run_row(branch=""),                                 # the branch is not named
     _run_row(created=""),                                # no creation time: closed ones could not be told apart
     _run_row(created="2026-11-26 12:00:00 GMT"),
+    # Of the shape of a time, and no time there is. Told apart digit by digit,
+    # one opened at the first would pass for one opened after every run of
+    # that year, and closed at the second for one closed before every one.
+    _run_row(created="2026-13-01T12:00:00Z"),
+    _run_row(created="2026-00-10T12:00:00Z"),
+    _run_row(created="2026-11-00T12:00:00Z"),
+    _run_row(created="2026-04-31T12:00:00Z"),
+    _run_row(created="2026-02-29T12:00:00Z"),            # a common year
+    _run_row(created="1900-02-29T12:00:00Z"),            # divisible by a hundred, and by four hundred not
+    _run_row(created="2026-11-26T24:00:00Z"),
+    _run_row(created="2026-11-26T12:60:00Z"),
+    _run_row(created="2026-11-26T12:00:60Z"),
     "",
     "only one field",
 ])
@@ -851,6 +1027,15 @@ def _not_as_expected(row: str) -> str:
     _row(42, "closed", SHA, closed=AFTER, opened=""),
     _row(42, "open", SHA, opened="2026-11-26 12:00:00 GMT"),
     _row(42, "closed", SHA, closed=AFTER, opened="yesterday"),
+    # … and a time has to be one there is. Of the shape of a time, a day there
+    # is not would pass for one: `2026-02-29`, in a common year, for a time
+    # later than every February the run could be made in.
+    _row(42, "open", SHA, opened="2026-02-29T12:00:00Z"),
+    _row(42, "open", SHA, opened="2026-13-01T12:00:00Z"),
+    _row(42, "open", SHA, opened="2026-11-26T12:60:00Z"),
+    _row(42, "closed", SHA, closed="2026-04-31T12:00:00Z"),
+    _row(42, "closed", SHA, closed="1900-02-29T12:00:00Z"),
+    _row(42, "closed", SHA, closed="2026-11-26T24:00:00Z"),
     # The owner and the name of the head repository: both, or neither.
     _row(42, "open", SHA, repo="/fork"),
     _row(42, "open", SHA, repo="someone/"),
@@ -943,13 +1128,12 @@ def test_lookup_reads_through_the_jq_filters_it_passes_to_gh(tmp_path, stand_in)
     into the line the step reads — its state as the API gives it, and whether
     it was merged — and a field the API leaves out comes back as an empty
     string, in its place. Here: one merged before the run was created, one
-    closed before it, one on another branch, one opened after the run, and the
-    one that started it, which is taken."""
+    closed before it, one on another branch, and the one that started it,
+    which is taken."""
     prs = [
         _as_the_api_lists(5, "closed", OTHER, None, closed_at=BEFORE),                       # its fork is gone
         _as_the_api_lists(6, "closed", OTHER, OF_THE_HEAD, closed_at=BEFORE, merged_at=BEFORE),
         _as_the_api_lists(7, "open", OTHER, OF_THE_HEAD, branch="feature/y"),
-        _as_the_api_lists(11, "open", OTHER, OF_THE_HEAD, created_at=LATER),
         _as_the_api_lists(42, "open", SHA, OF_THE_HEAD),
     ]
     prs_json = json.dumps(prs)
@@ -957,7 +1141,6 @@ def test_lookup_reads_through_the_jq_filters_it_passes_to_gh(tmp_path, stand_in)
         _row(5, "closed", OTHER, repo="/", closed=BEFORE),
         _row(6, "closed", OTHER, merged="yes", closed=BEFORE),
         _row(7, "open", OTHER, branch="feature/y"),
-        _row(11, "open", OTHER, opened=LATER),
         _row(42, "open", SHA),
     ]
     proc, output, argv = _run_lookup(tmp_path, stand_in, "json,json", run_json=RUN_JSON, prs_json=prs_json)
@@ -989,16 +1172,22 @@ def test_lookup_counts_what_the_api_says_of_the_pull_requests_that_were_open_whe
 
 
 @pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
-def test_lookup_leaves_the_one_open_with_the_head_alone_when_a_rival_came_after_the_run(tmp_path, stand_in):
-    """As above, with one other: opened after the run, on the branch the run was
-    on, open now and at the head commit of the run — a rival. The times may be
-    off, and it the one that started the run, with the other the one left by
-    them: nothing tells. Nothing is written to either."""
-    prs = [_as_the_api_lists(7, "open", SHA, OF_THE_HEAD, created_at=LATER),
-           _as_the_api_lists(42, "open", SHA, OF_THE_HEAD)]
+@pytest.mark.parametrize("other, heads", [
+    (_as_the_api_lists(7, "open", SHA, OF_THE_HEAD, created_at=LATER), " #7, #42"),
+    (_as_the_api_lists(7, "open", OTHER, OF_THE_HEAD, created_at=LATER), " #42"),
+    (_as_the_api_lists(7, "closed", SHA, OF_THE_HEAD, created_at=LATER, closed_at=LATER), " #7, #42"),
+    (_as_the_api_lists(7, "closed", OTHER, OF_THE_HEAD, created_at=LATER, closed_at=LATER), " #42"),
+], ids=["open_with_the_head", "open_another_head", "closed_with_the_head", "closed_another_head"])
+def test_lookup_writes_to_neither_when_one_on_the_branch_was_opened_after_the_run(tmp_path, stand_in, other, heads):
+    """As above, with one other on the branch: opened after the run, and a rival
+    whatever its state and its head now. The times may be off, and it the one
+    that started the run, with the other the one left by them: nothing tells.
+    Nothing is written to either, and the one with the head commit of the run
+    now is named."""
+    prs = [other, _as_the_api_lists(42, "open", SHA, OF_THE_HEAD)]
     proc, output, argv = _run_lookup(tmp_path, stand_in, "json,json", run_json=RUN_JSON, prs_json=json.dumps(prs))
     assert (proc.returncode, output) == (0, NOT_FOUND) and argv == [RUN_ARGV, LIST_ARGV]
-    assert _said(proc) == [SEVERAL.format(all="7, #42", heads=" #7, #42")] and proc.stderr == ""
+    assert _said(proc) == [SEVERAL.format(all="7, #42", heads=heads)] and proc.stderr == ""
 
 
 @pytest.mark.skipif(BASH is None or JQ is None, reason="needs bash and jq")
@@ -1128,6 +1317,17 @@ def test_the_action_is_pinned_and_gets_the_number_it_was_given():
     for name in (PRIVILEGED, LEGACY):
         for ref in re.findall(r"uses:\s*(\S+)", "\n".join(_body(name))):
             assert re.fullmatch(pinned, ref), f"{name}: {ref}"
+
+
+def test_the_action_is_told_the_pull_request_of_the_event():
+    """Under pull_request and pull_request_target the history on disk is that
+    of the base of the pull request of the event. The action is given the
+    event's number next to the one the workflow passes, and refuses the two
+    where they are not one (test_gh_integration.py)."""
+    yml = (ROOT / "action.yml").read_text(encoding="utf-8")
+    assert [line.strip() for line in yml.splitlines() if line.strip().startswith(("PR_NUMBER:", "EVENT_PR_NUMBER:"))] == [
+        "PR_NUMBER: ${{ inputs.pull-request-number || github.event.pull_request.number }}",
+        "EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}"]
 
 
 def _vendored_steps(name: str) -> list[list[str]]:

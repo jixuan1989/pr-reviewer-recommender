@@ -200,7 +200,7 @@ def main() -> int:
         lok, hik = wilson(hitsk, n)
         print(f"Top-1 命中率: {hits1}/{n} = {hits1 / n:.0%}（95% 置信区间 {lo1:.0%}–{hi1:.0%}）")
         print(f"Top-{args.top} 命中率: {hitsk}/{n} = {hitsk / n:.0%}（95% 置信区间 {lok:.0%}–{hik:.0%}）")
-        print(f"MRR: {rr_sum / n:.3f}")
+        print(f"MRR@{args.top}: {rr_sum / n:.3f}")   # 名次倒数只在前 top 个推荐里找（见上）
         print(f"无候选的 PR: {no_cand} 个（按未命中计）")
     else:
         print("没有可评估的 PR（均无作者以外的真人 review）")

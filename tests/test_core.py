@@ -272,7 +272,7 @@ print([(c.key, c.score, list(c.module_detail), c.seams) for c in out])
 
 def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     """action.yml runs on pull_request_target or workflow_run, in a job with a
-    write token, and nothing here is exercised by the other tests. Five
+    write token, and nothing here is exercised by the other tests. Six
     properties are load-bearing and easy to undo with a well-meant edit: the
     checkout is of the PR's base commit, never of the PR head, and on events
     that carry no pull request it is left to the checkout action, which takes
@@ -280,10 +280,13 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     cannot end up on a newer tip of the default branch; it leaves no
     credentials behind; the checkout action is pinned to a commit; the pull
     request number can come from an input, for the event that carries no
-    number; and that input wins over the event. Beyond that every input has to
-    reach the action: one that is declared but not passed on would be a knob
-    that silently does nothing, so each environment variable is compared with
-    the one expression it must hold."""
+    number; that input wins over the event — on an event that carries a pull
+    request, with that one's own number alone; and the number of the event's
+    pull request is passed on apart, empty where the event has none, by which
+    the action sees to the one before: the commit on disk is that of its base.
+    Beyond that every input has to reach the action: one that is declared but
+    not passed on would be a knob that silently does nothing, so each
+    environment variable is compared with the one expression it must hold."""
     text = (Path(__file__).resolve().parents[1] / "action.yml").read_text(encoding="utf-8")
     checkout = re.search(r"^[ \t]*uses:\s*(\S+)", text, flags=re.M)
     assert checkout and re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.group(1))
@@ -307,6 +310,9 @@ def test_action_file_checks_out_the_base_side_only_and_wires_every_input():
     assert dict(wired) == {
         "GITHUB_TOKEN": "${{ inputs.github-token }}",
         "PR_NUMBER": "${{ inputs.pull-request-number || github.event.pull_request.number }}",
+        # the pull request of the event — empty where the event has none — by which the action refuses a number
+        # given that is another's: on pull_request and pull_request_target the commit on disk is that of its base
+        "EVENT_PR_NUMBER": "${{ github.event.pull_request.number }}",
         # the branch whose commit is on disk, which the action names in the comment when it is
         # not the branch the PR targets (a PR against another branch, under workflow_run)
         "BASE_REF": "${{ github.event.pull_request.base.ref || github.ref_name }}",

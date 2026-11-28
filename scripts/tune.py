@@ -142,7 +142,7 @@ def main() -> int:
         rows.append((hk / n, h1 / n, rr / n, hl, rw, cw, dw, tag))
 
     rows.sort(reverse=True)
-    print(f"{'Top3':>6} {'Top1':>6} {'MRR':>6}   半衰期  λr λx λd")
+    print(f"{'Top3':>6} {'Top1':>6} {'MRR@3':>6}   半衰期  λr λx λd")
     print("-" * 58)
     for t3, t1, mrr, hl, rw, cw, dw, tag in rows:
         print(f"{t3:6.0%} {t1:6.0%} {mrr:6.3f}   {hl:>4.0f}d {rw:>4} {cw:>3} {dw:>3}{tag}")

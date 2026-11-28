@@ -8,13 +8,15 @@ history.
 Backtest of 2026-11-25. For each PR, the commit history and the review records
 that went into its recommendation are cut off at the moment it was opened:
 
-| Repository | Merged PRs scored | Top-1 | Top-3 | MRR |
+| Repository | Merged PRs scored | Top-1 | Top-3 | MRR@3 |
 |---|---|---|---|---|
 | apache/iotdb | 99 | 23% (16–32%) | 77% (68–84%) | 0.487 |
 | apache/tsfile | 51 | 57% (43–69%) | 82% (70–90%) | 0.670 |
 
-A PR counts as a hit when someone the action recommended did review it; the
-parentheses hold 95% Wilson intervals. Protocol and caveats: `DESIGN.md` §5 and §7.
+A PR counts as a hit when someone the action recommended did review it, and
+MRR@3 is the mean of 1/rank over the first three recommended — a real reviewer
+ranked fourth or lower, or not at all, counts as 0. The parentheses hold 95%
+Wilson intervals. Protocol and caveats: `DESIGN.md` §5 and §7.
 The cut-off is by timestamps, to the second: a review submitted in that second
 counts, and so does a commit made in it. Four things in it are not as of that
 moment. A PR is scored on the files it has once merged, not on those it had
@@ -34,11 +36,13 @@ history of every PR is read from the default branch, PRs against other branches
 included; the reviews come from the 200 merged PRs that were scanned, where the
 action takes them from the latest 100 (with 100, tsfile's sample is 16 PRs:
 `DESIGN.md` §7); and the scan that maps commit authors to accounts goes up to
-20,000 commits, where the action's goes up to 3,000. Going by dates has one
-limit: a commit that reached the base branch by a merge, on a branch that was
-not rewritten since, counts from the day it was written, which is before the
-day it became visible in that branch; a commit squashed or rebased on merge
-counts from the merge.
+20,000 commits, where the action's goes up to 3,000. The files of each PR are
+complete in both: where GitHub counts more than the hundred that one GraphQL
+answer holds, the REST list is paged through (`fetch_merged_prs`). Going by
+dates has one limit: a commit that reached the base branch by a merge, on a
+branch that was not rewritten since, counts from the day it was written, which
+is before the day it became visible in that branch; a commit squashed or
+rebased on merge counts from the merge.
 
 ## How it scores
 
@@ -218,6 +222,18 @@ a recommendation: the listener takes from the run the fact that it happened and
 two IDs — the run's number and its head commit — and reads everything else
 through the API.
 
+What keeps the signal workflow harmless, then, is not the file: it is that a PR
+from a fork gets a token that may only read, and no secrets. That is so by
+default. In a **private or internal repository** it depends on two settings,
+under Settings → Actions → General → "Fork pull request workflows": leave
+**Send write tokens to workflows from pull requests** and **Send secrets to
+workflows from pull requests** off wherever PRs may come from people you would
+not trust with write access. With either on, the definition of the signal
+workflow is theirs to change — `permissions: {}` in the template is what the
+file asks for, and a PR can edit the file. A PR from a branch of the repository
+itself is from someone who has write access already; in a public repository
+GitHub gives fork PRs a read-only token and no secrets whatever the settings.
+
 ```yaml
 name: reviewer-signal
 
@@ -230,8 +246,8 @@ on:
     # reopened: one closed and opened again is recommended for as on opening.
 
 # The definition that runs is taken from the pull request, so the PR that
-# triggers it may have changed this file. It therefore gets nothing: no token,
-# no checkout, and one echo. Its only purpose is to complete.
+# triggers it may have changed this file. It therefore asks for nothing: no
+# permission, no checkout, and one echo. Its only purpose is to complete.
 permissions: {}
 
 jobs:
@@ -302,6 +318,27 @@ jobs:
           # names neither the owner nor the repository of its head.
           sep=$'\x1f'
           time_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          stamp() { local d=${1//[^0-9]/}; echo "${d:0:14}"; }
+          lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+          # Times are told apart digit by digit, as numbers are, and that puts two
+          # in order only where both are times there are. So each is asked to be in
+          # the calendar as well: the month, the day — February's by the year —, and
+          # the hour, the minute and the second each within its range. Left to its
+          # shape alone, `2026-13-45T25:61:61Z` would pass for a time later than
+          # every other, and a pull request opened at it for one opened after every
+          # run. Asked in a condition, where its failing is seen and ends nothing.
+          in_calendar() {
+          local t=${1//[^0-9]/}
+          local y=$((10#${t:0:4})) m=$((10#${t:4:2})) d=$((10#${t:6:2})) days
+          [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] || return 1
+          [ "${t:8:2}" -le 23 ] && [ "${t:10:2}" -le 59 ] && [ "${t:12:2}" -le 59 ] || return 1
+          case $m in
+          2) if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then days=29; else days=28; fi ;;
+          4|6|9|11) days=30 ;;
+          *) days=31 ;;
+          esac
+          [ "$d" -le "$days" ]
+          }
           # Each field comes as the API gives it or not at all: a string as it
           # is, a missing one as empty, anything else makes jq fail. Written
           # out as text instead, a number or an object would pass for a name: a
@@ -313,15 +350,13 @@ jobs:
           IFS=$sep read -r run_sha branch head_repo created <<< "$run" || true
           if [[ "$run_sha" != "$HEAD_SHA" || -z "$branch" ]] \
             || [[ ! "$head_repo" =~ ^[^/]+/[^/]+$ ]] \
-            || [[ ! "$created" =~ $time_re ]]; then
+            || [[ ! "$created" =~ $time_re ]] || ! in_calendar "$created"; then
           # The repository of the head has to be an owner and a name, and
           # nothing more: the listing below is asked for by that owner.
           # Said with blanks where the separators were, which the log would not show.
           echo "::error::run $RUN_ID does not say what it ran on; the API answered: ${run//$sep/ }"
           exit 1
           fi
-          stamp() { local d=${1//[^0-9]/}; echo "${d:0:14}"; }
-          lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
           # Says which pull request started the run, from what the listing
           # lists. It was started by a pull request that was open, on the branch
           # the run was on, when the run was created. Of the pull requests on
@@ -339,31 +374,36 @@ jobs:
           # than one: nothing tells which. None with the head commit of the run:
           # nothing to recommend, as the one that started it was pushed to since.
           # The times are not trusted altogether, though. They come from
-          # another place than the run's own, each to the second: the pull
-          # request that started the run may be put after it, and the one
-          # candidate left may be another. So one put after the run, by its
-          # time, that is open now and has the head commit of the run now is
-          # kept as a rival, and with one candidate that would be written to
-          # there are two, and nothing is written. A rival closed since is no
-          # rival: were it the one, there is nothing to recommend for it. One
-          # put before the run by its closing time is no rival either: were it
-          # the one, it was open when the run was created and is closed since,
-          # and for its closing to be put before the run the times would be off
-          # by more than the time from the run's creation to it. Alone, a rival
-          # is no candidate: as like a later pull request on a branch brought
-          # back to the run's commit, with the one that started the run pushed
-          # over, as the one itself with the times off; nothing is written
-          # either way.
+          # another place than the run's own, each to the second, and the pull
+          # request that started the run may be put on the wrong side of the
+          # run's creation by them: opened a moment before the run was created,
+          # it is put after; closed a moment after, it is put before. Left out
+          # then, the one candidate left may be another, which is written to.
+          # So one left out by its times is kept as a rival. One put after the
+          # run by its opening time is one whatever its state and its head now:
+          # closed since, it may well be the one. One put before the run by its
+          # closing time is one only with the head commit of the run now: were
+          # it the one, it was open when the run was created and was closed
+          # right after, before anything was pushed. Were every one closed on a
+          # branch before a run a rival, nothing would be written to on a branch
+          # used before. Where there are two candidates or more, or the one
+          # candidate that would be written to, a rival makes it that there may
+          # be two, and nothing is written. Alone, a rival is no candidate: as
+          # like a later pull request on a branch brought back to the run's
+          # commit, with the one that started the run pushed over, as the one
+          # itself with the times off; nothing is written either way.
           # Every line is checked for its shape first, and a pull request met
           # twice counts once: the pages of the listing are asked for one after
           # the other, and one opened in the meantime moves them on by one, so
-          # that the last of a page is the first of the next. A line not
-          # understood is neither "another pull request" nor "none found": taken
-          # for either, it would leave a green run that wrote to the wrong pull
-          # request, or to none.
+          # that the last of a page is the first of the next. Met twice and said
+          # two ways — pushed to, or closed, between the two pages —, the step
+          # fails: either line may be the one that keeps a pull request from
+          # being written to. A line not understood is neither "another pull
+          # request" nor "none found": taken for either, it would leave a green
+          # run that wrote to the wrong pull request, or to none.
           classify() {
-          local number state merged oid ref owner name closed opened listed=0 place shaped seen=""
-          local numbers=() states=() with_head=() unnamed=() rivals=()
+          local number state merged oid ref owner name closed opened listed=0 place shaped seen="" line met same one
+          local numbers=() states=() with_head=() unnamed=() rivals=() rival_heads=() earlier=()
           while IFS=$sep read -r number state merged oid ref owner name closed opened; do
           [ -n "$number" ] || continue
           shaped=yes
@@ -372,7 +412,7 @@ jobs:
           [[ "$merged" =~ ^(yes|no)$ ]] || shaped=no
           [[ "$oid" =~ ^[0-9a-f]{40}$ ]] || shaped=no
           [ -n "$ref" ] || shaped=no
-          [[ "$opened" =~ $time_re ]] || shaped=no
+          [[ "$opened" =~ $time_re ]] && in_calendar "$opened" || shaped=no
           if [ -n "$owner" ] && [ -n "$name" ]; then place=named
           elif [ -z "$owner" ] && [ -z "$name" ]; then place=none
           else shaped=no; place=none
@@ -380,22 +420,40 @@ jobs:
           if [ "$state" = open ]; then
           if [ "$merged" != no ] || [ -n "$closed" ]; then shaped=no; fi
           else
-          [[ "$closed" =~ $time_re ]] || shaped=no
+          [[ "$closed" =~ $time_re ]] && in_calendar "$closed" || shaped=no
           fi
           if [ "$shaped" = no ]; then
           echo "::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened"
           return 1
           fi
-          case " $seen" in *" $number "*) continue ;; esac
+          line="$number$sep$state$sep$merged$sep$oid$sep$ref$sep$owner$sep$name$sep$closed$sep$opened"
+          case " $seen" in *" $number "*)
+          met=""; same=no
+          for one in "${earlier[@]}"; do
+          case "$one" in
+          "$number"$sep*) met=$one; if [ "$one" = "$line" ]; then same=yes; fi; break ;;
+          esac
+          done
+          if [ "$same" != yes ]; then
+          echo "::error::the listing answers two ways of one pull request: ${met//$sep/ } — and: ${line//$sep/ }"
+          return 1
+          fi
+          continue ;;
+          esac
           seen="$seen$number "
+          earlier+=("$line")
           listed=$((listed + 1))
           [ "$ref" = "$branch" ] || continue
           if [ "$place" = named ] && [ "$(lower "$owner")/$(lower "$name")" != "$(lower "$head_repo")" ]; then continue; fi
           if [[ "$(stamp "$opened")" > "$(stamp "$created")" ]]; then
-          if [ "$state" = open ] && [ "$oid" = "$HEAD_SHA" ]; then rivals+=("$number"); fi
+          rivals+=("$number")
+          if [ "$oid" = "$HEAD_SHA" ]; then rival_heads+=("$number"); fi
           continue
           fi
-          if [ "$state" != open ] && [[ "$(stamp "$closed")" < "$(stamp "$created")" ]]; then continue; fi
+          if [ "$state" != open ] && [[ "$(stamp "$closed")" < "$(stamp "$created")" ]]; then
+          if [ "$oid" = "$HEAD_SHA" ]; then rivals+=("$number"); rival_heads+=("$number"); fi
+          continue
+          fi
           numbers+=("$number")
           states+=("$state")
           if [ "$oid" = "$HEAD_SHA" ]; then with_head+=("$number"); fi
@@ -406,7 +464,7 @@ jobs:
           if [ "${#numbers[@]}" -gt 1 ] \
             || { [ "${states[0]}" = open ] && [ "${#with_head[@]}" = 1 ] && [ "${#unnamed[@]}" = 0 ]; }; then
           numbers+=("${rivals[@]}")
-          with_head+=("${rivals[@]}")
+          with_head+=("${rival_heads[@]}")
           fi
           if [ "${#numbers[@]}" -gt 1 ]; then
           all=$(printf '%s\n' "${numbers[@]}" | sort -n | paste -sd, -)
@@ -428,12 +486,17 @@ jobs:
           # branch that is gone since. Nothing else says which pull
           # requests from a fork are on that branch. A run names the pull
           # request that started it only for one from a branch of this
-          # repository. Not the search for the head commit: it left a pull
-          # request from a fork out now and then — of twelve closed ones
-          # looked at on 2026-11-26, one; of twelve in each of two
-          # repositories a day later, none — and one left out is one
-          # candidate the fewer. The one that started the run gone from the
-          # list, another on that branch is taken for it, and written to.
+          # repository, not for one from a fork: of the latest 60 runs of pull
+          # request events in each of two repositories (2026-11-27), every one
+          # from a fork, none named its pull request. Not the search for the
+          # head commit: it left a pull request from a fork out now and then —
+          # of twelve closed ones looked at on 2026-11-26, one; of twelve in
+          # each of two repositories a day later, none — and one left out is
+          # one candidate the fewer. Nor, as far as seen, is one whose fork is
+          # gone since: of twenty-four such, every one closed, looked for by
+          # their head in two repositories (2026-11-27), none was on the
+          # listing. Were the one that started the run gone from the list,
+          # another on that branch is taken for it, and written to.
           # Asked once: none found is the usual answer once the author pushed
           # again — the head has moved on, and that push starts a run of its
           # own — and a listing that failed fails this step, for it must not
@@ -557,26 +620,29 @@ and `workflow-example-workflow-run.yml`. What keeps the second one safe:
 - The PR is looked up through the API, in a job that can read and cannot write.
   The event is not enough to go by: it has no `pull_request` field, and for a
   PR from a fork — the case the lookup is for — its list of them,
-  `workflow_run.pull_requests`, is empty as well. So the lookup works the same
-  for PRs from forks and for the others: it asks for the PRs, open, closed and
-  merged alike, whose head is the branch the run was on in the repository the
-  run's head is in, and goes through them, as a PR may have been closed while
-  the run waited. The list is GitHub's own, not a search index, and is read
-  page by page. On 2026-11-27 it had all 60 PRs tried in each of the two
-  repositories, in under three seconds each, those whose head branch is gone
-  since included. The search for the head commit had them all that day as
-  well; the day before, it had left out one of twelve closed PRs from forks
-  of apache/iotdb.
+  `workflow_run.pull_requests`, is empty as well. Nor does the run say, asked
+  about by its number: of the latest 60 runs of `pull_request` events in each
+  of the two repositories (2026-11-27), every one from a fork, none named the
+  PR that started it. So the lookup works the same for PRs from forks and for
+  the others: it asks for the PRs, open, closed and merged alike, whose head
+  is the branch the run was on in the repository the run's head is in, and
+  goes through them, as a PR may have been closed while the run waited. The
+  list is GitHub's own, not a search index, and is read page by page. On
+  2026-11-27 it had all 60 PRs tried in each of the two repositories, in under
+  three seconds each, those whose head branch is gone since included. A PR
+  whose fork is gone is not on it: of 24 such, looked for the same day, none
+  was. The search for the head commit had the 60 that day as well; the day
+  before, it had left out one of twelve closed PRs from forks of apache/iotdb.
 - A PR may have started the run when its head branch is the branch the run was
   on — the same branch in another repository is another PR's — and when it was
   open at the time: opened no later than the run was created, and open now or
-  closed after the run was created. A PR opened after the run was created did
-  not exist to start it, whatever its state now. Every PR on that branch that
-  was open at the time counts, whatever head it has now: the one that started
-  the run may have been pushed to, or closed, while the run waited, and a PR
-  that has the run's head commit now may have had another when the run was
-  created. One whose head repository is not named — its fork is gone — is
-  counted too, and never taken for the one: it may be in another repository.
+  closed after the run was created. Every PR on that branch that was open at
+  the time counts as a candidate, whatever head it has now: the one that
+  started the run may have been pushed to, or closed, while the run waited,
+  and a PR that has the run's head commit now may have had another when the
+  run was created. One whose head repository is not named — its fork is gone —
+  is counted too, and never taken for the one: it may be in another
+  repository.
 - One such PR, with the head commit of the run, and no rival (two items
   down): that is the one. More than one — a branch sent to two base branches —
   and nothing tells which of them started the run, so none is written to,
@@ -591,28 +657,36 @@ and `workflow-example-workflow-run.yml`. What keeps the second one safe:
   started the run is then pushed to, closed, and put back to the run's commit:
   the other PR has the run's head commit and is open, and is not written to.
   The head commit each has now does not tell the two apart; when they were
-  open does. So it stays, whatever is pushed, closed or opened later — save
-  for a PR opened in the very second in which the run was created, for the
-  times being off (next item), and for a listing that comes back short ("What
-  this form does not cover").
+  open does. So nothing is written to either, whatever is pushed or closed
+  later — save for a listing that comes back short ("What this form does not
+  cover"). A PR opened in the very second in which the run was created, and
+  one opened later, are the next item's.
 - The times are not trusted altogether. They come from two APIs, the listing
-  of the PRs and the run, each to the second. Should they disagree, the PR
-  that started the run is put after it and left out, and of those left another
-  may be the one candidate — and be written to. So a PR put after the run by
-  its time is kept as a rival while two things hold: it is open now, and it
-  has the head commit of the run now. With two or more candidates, or with the
-  one candidate that would be written to, a rival makes the answer "there may
-  be two", and nothing is written. A rival closed since is no rival: were it
-  the one that started the run, there is nothing to recommend for it. Alone, a
-  rival is no candidate: as like a later PR on a branch brought back to the
-  run's commit, the one that started the run pushed over since, as the one
+  of the PRs and the run, each to the second, and the PR that started the run
+  may be put on the wrong side of the run's creation: opened a moment before
+  the run was created, it is put after; closed a moment after, it is put
+  before. Left out then, the one candidate left may be another, which is
+  written to. So a PR left out by its times is kept as a rival. One put after
+  the run by its opening time is one whatever its state and its head now:
+  closed since, it may well be the one. One put before the run by its closing
+  time is one only with the head commit of the run now: were it the one, it
+  was open when the run was created and was closed right after, before
+  anything was pushed. Were every PR ever closed on a branch a rival, nothing
+  would be written to on a branch that had been used before. With two or more
+  candidates, or with the one candidate that would be written to, a rival
+  makes the answer "there may be two", and nothing is written. Alone, a rival
+  is no candidate: as like a later PR on a branch brought back to the run's
+  commit, with the one that started the run pushed over since, as the one
   itself with the times off — nothing is written either way. In the answer
   "there may be two", the PRs named are all the candidates and rivals, and
   those of them with the run's head commit are named after.
 - A PR met twice in the listing counts once. Its pages are asked for one after
   the other, and a PR opened in the meantime moves them on by one, so that the
   last of one page is the first of the next. Counted twice, the one that
-  started the run would be two, and nothing written.
+  started the run would be two, and nothing written. Met twice and said two
+  ways — pushed to, or closed, between the two pages —, the step fails, and
+  says both lines: either may be the one that keeps a PR from being written
+  to, or lets it be.
 - What the lookup hands on is a number, or nothing. What it found comes in one
   of five shapes, each spelled out: `number:<n>`; `several:<n,n>:<n,n>`, those
   that may have started the run, rivals included, then those of them with the
@@ -626,10 +700,14 @@ and `workflow-example-workflow-run.yml`. What keeps the second one safe:
   SHA, a branch, times in one form, and a repository named by an owner and a
   name or not named at all; and each field has to be a string or absent, as
   the API gives it — written out instead, a number or an object would pass
-  for a name. A line not understood would else pass for another
-  PR's or for nobody's. A failure must not read as "no PR", which would skip
-  the recommendation and leave a green run — nor may one PR drop out of the
-  count and leave another to be written to.
+  for a name. Each time has to be one there is, as well: the month, the day,
+  and the hour, the minute and the second each within its range. Times are
+  told apart digit by digit, so a time that is no time would pass for one
+  later than every other — a PR opened at it for one opened after every run —
+  and the time the run was created is asked the same. A line not understood
+  would else pass for another PR's or for nobody's. A failure must not read as
+  "no PR", which would skip the recommendation and leave a green run — nor may
+  one PR drop out of the count and leave another to be written to.
 - No PR with the run's head commit is the usual case of the author having
   pushed again in the meantime. Nothing happens on that run when the push is
   before the lookup: the push starts a run of its own, and that one
@@ -646,8 +724,9 @@ and `workflow-example-workflow-run.yml`. What keeps the second one safe:
 - Drafts are left alone by the action, which reads the flag from the PR. A signal
   workflow has no trustworthy flag to offer. So is a PR that is closed by the
   time the action gets to it: the lookup already passes nothing on for one
-  closed after the run was created, and the action reads the PR again right
-  before it writes.
+  closed after the run was created, and the action reads the PR again before
+  its first write, before each review request that follows a first, and once
+  more before its comment ("Behaviour").
 
 What this form does not cover:
 
@@ -675,7 +754,9 @@ What this form does not cover:
   neither is written to, as nothing tells which of them started the run,
   whatever head each has now. They stay that way while both are open: a push
   moves both, as they share the branch. One closed before the run was created
-  did not start it and is not counted. One that was closed when the run was
+  did not start it: it is not counted, unless it has the run's head commit
+  now, and then it keeps the run from writing to another PR on the branch
+  ("The times are not trusted altogether"). One that was closed when the run was
   created and has been opened again since counts as open at the time: that can
   cost a run its recommendation, and cannot have the wrong PR written to.
 - A PR whose signal run waits for an approval, as runs of PRs from forks can and,
@@ -690,43 +771,55 @@ What this form does not cover:
 - The author of a PR can open a second one from the same branch, to another base
   branch, and from then on keep both from being recommended for: every run of
   that branch has two PRs to choose from and writes to neither, until one of
-  them is closed and a later event brings a run. It costs a recommendation and
-  nothing else. Only the author can, or someone who can push to the PR's
-  repository: a PR from another repository is never a candidate.
-- A PR opened after the run was created is not a candidate, so a second one
-  opened on that branch later does not keep the run that went before from
-  finding the first, whether the second is open or closed. Two things are left
-  there. A PR opened in the same second in which the run was created is not
-  left out, as the PR that started the run may have been opened in it: only
-  together with a listing that leaves that PR out could it be taken for it.
-  And the rivals are told by times as well. The one that started the run, put
-  after it by its times and closed since, is neither a candidate nor a rival:
-  the other PR on the branch, open and at the run's commit, is the one
-  candidate, and it is written to. That was tried on the PRs of the two
-  repositories, the newest 1,000 of each (2026-11-27, read-only): 42 head
-  branches that two or more PRs share, with 103 PRs on them. Every one of
-  those was taken for the one that started a run, its times put late against
-  the run's by 1, 5 and 60 seconds, and the listing taken 10 seconds, a
-  minute, an hour and long after. Without rivals, of the 94 PRs of
-  apache/tsfile up to 3 would have had another PR written to at each setting;
-  with them at most 1 — one closed within the ten seconds after it opened —
-  and none of the 9 of apache/iotdb either way. Counting every PR put after
-  the run as a rival, closed ones included, leaves none wrong, and on a
-  listing taken long after the run withholds the answer from one more of the
-  94, which is open; `DESIGN.md` §11 has the numbers. What is written in such
-  a case is right for the PR written to — the action reads its files and asks
-  for reviewers for them — and the PR that started the run gets none from that
-  run.
-- What is left altogether is a listing that comes back short. Should it leave
-  out the PR that started the run and list another on that branch, open at the
-  time and with the run's head commit now, that other one is written to. What
-  is written is right for it — the action reads its files and asks for
-  reviewers for them — but it is a recommendation that no event of that PR
+  them is closed, the branch is pushed to, and the run of that push comes —
+  until then the one closed is at the run's head commit still, and counts as
+  a rival. It costs a recommendation and nothing else. Only the author can, or
+  someone who can push to the PR's repository: a PR from another repository is
+  never a candidate, nor a rival.
+- A PR opened after the run was created did not exist to start it: it is not a
+  candidate, but a rival (see above), open or closed, whatever head it has
+  now. The rule costs a run its recommendation where the PR that started it
+  is the one candidate that would be written to, and it was weighed against
+  that on the PRs of the two repositories, the newest 1,000 of each
+  (2026-11-27, read-only): 39 head branches that two or more PRs share, with
+  97 PRs on them — 36 branches and 90 PRs in apache/tsfile, 9 of them closed
+  within a minute of being opened, and 3 branches and 7 PRs in apache/iotdb.
+  Every one of those PRs was taken for the one that started a run, at the head
+  it has now; the run was put 1, 5 and 60 seconds after its opening, as a run
+  is made a moment after its event, and as much before, which is the times
+  being off; and the listing was taken 10 seconds, a minute, an hour and long
+  after. On each the rule itself was run, the lookup's code as it is in the
+  file, and what it would have written to was set against the PR the run was
+  taken to start from. With no rivals, of the 90 PRs of apache/tsfile another
+  PR would have been written to for two at each setting where the run is put
+  before its PR by the times — one, on a listing that comes long after — and
+  for one where it is 60 seconds late; with a rival only for a PR opened
+  after the run, for none where the run is put before its PR and for one
+  where it is 60 seconds late; with the rule as it is, for none in any
+  setting. It is not free: at each of the sixteen settings where the run
+  comes after its PR — four delays, four readings of the listing — it leaves
+  one PR of the 90 without a recommendation, a PR alone on its branch and
+  open, which a rival keeps it from. Of the 7 of
+  apache/iotdb no rule wrote to a wrong PR, and none left one out. Where the
+  run is put before its PR by its times, that PR is left out: nothing is
+  written to, and the run ends with a note. `DESIGN.md` §11 has the numbers,
+  and the two PRs each kind of rival is about. What is written in a wrong
+  case would be right for the PR written to — the action reads its files and
+  asks for reviewers for them — and the PR that started the run would get
+  none from that run.
+- What is left altogether is a listing that comes back short. One way it does
+  is known: a PR whose fork is gone is not on it. So the PR that started the
+  run is not found once its fork is deleted while the run waits, and the run
+  ends with a note and no recommendation. Beyond that, should the listing
+  leave out the PR that started the run and list another on that branch, open
+  at the time and with the run's head commit now, that other one is written
+  to. What is written is right for it — the action reads its files and asks
+  for reviewers for them — but it is a recommendation that no event of that PR
   asked for, and the PR that started the run gets none from that run. For it
   to happen, two PRs have to be open on one branch and the listing has to
-  miss one of them. That the listing misses any was not seen; none of the
-  runs it was tried on had two PRs on one branch ("The lookup as it is now,
-  read-only").
+  miss one of them. That the listing misses any other was not seen; none of
+  the runs it was tried on had two PRs on one branch ("The lookup, read-only,
+  on a laptop").
 
 The tests compare the two files with what they should be, line by line, so that
 nothing can be added to them: no permission, no expression read from the event,
@@ -737,14 +830,29 @@ one PR on the branch; two or more that were open when the run was created,
 whatever head each has now; one pushed to since; one closed since; one opened
 after it; one whose fork is gone; ones from another branch or another
 repository; none; a failed listing; a line of the answer that is not as
-expected, field by field; and an answer the step has no case for. One opened
-after the run is a rival — it makes "there may be two" with the one candidate
-that would be written to and with two or more candidates, and only with those —
-while it is open and at the run's head commit: closed since, at another commit,
-on another branch or in another repository, it is none. A PR met twice counts
-once. The step's own jq filters, run by jq, fail on a page that is not a list,
-on a number that is not a whole one, and on a field that is neither a string
-nor absent. The step is
+expected, field by field; and an answer the step has no case for. A rival is
+asked for on its own conditions: one opened after the run, whatever its state
+and its head now; one closed before the run, with the run's head commit and
+without it, merged and not; each from another branch or another repository,
+where it is none. It makes "there may be two" with the one candidate that would
+be written to and with two or more candidates, and only with those: where the
+one candidate is closed since, at another commit, or without a named
+repository, nothing is written whatever a rival says. The two are taken from
+two PRs of one repository (2026-11-27): on one branch, at one head commit, the
+older one open still and the later one closed ten seconds after it was
+opened. Taken as started by the later one, on a run put 60 seconds after its
+opening: by its closing time that one is put before the run, and nothing is
+written to the older one. Taken as started by the older one, on a run made
+hours after the later one was opened and closed: nothing is written to it
+either, the later one being at the head commit of the run still. A PR met
+twice counts once; met twice and said two ways it fails the step, and a third
+page that says a third thing of it as well. Times are read as times there are
+— the last day of February by the year, the last second of a day — and a run
+created at the 29th of February of a common year, at the 31st of April, at 24
+o'clock, at the 60th minute or at the 60th second fails it, before the listing
+is asked for. The step's own jq filters, run by jq, fail on a page that is not
+a list, on a number that is not a whole one, and on a field that is neither a
+string nor absent. The step is
 run once more with the real `gh` against a fake API: it reads the run first and
 makes the listing after, asks for the listing once, reads a listing of three
 pages to the end before it names a pull request — and names none where a PR
@@ -753,16 +861,17 @@ once —, and fails when a page cannot be read, when
 a page is not a list, when
 the API will not answer, and on what the API says of a PR that is not as
 expected. They also check that this page shows the files as they are, the
-vendored form of each as its example shows it, and that every `uses:` in them,
-the commented-out vendored form included, names a commit — the checkout of that
-form the one `action.yml` uses.
+vendored form of each as its example shows it, that every `uses:` in them, the
+commented-out vendored form included, names a commit — the checkout of that
+form the one `action.yml` uses —, and that the action is told the PR of the
+event ("Inputs").
 
 ### Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
 | `github-token` | — (required) | Token with `pull-requests: write`; the checkout needs `contents: read` as well. `secrets.GITHUB_TOKEN` is enough on `pull_request_target` and on `workflow_run`. |
-| `pull-request-number` | — | Number of the pull request. Taken from the event when left out, as on `pull_request_target`. A `workflow_run` event has no `pull_request` field, so that workflow passes the number. It has to be the number on its own: 1 to 12 digits and no leading zero. Anything but an empty string takes the place of the event's number, and the action stops before it asks the API when that is not a number. |
+| `pull-request-number` | — | Number of the pull request. Taken from the event when left out, as on `pull_request_target`. A `workflow_run` event has no `pull_request` field, so that workflow passes the number. It has to be the number on its own: 1 to 12 digits and no leading zero. Anything but an empty string takes the place of the event's number, and the action stops before it asks the API when that is not a number. On `pull_request` and `pull_request_target` it has to be the event's own number: the commit on disk is the base of that PR as the event had it, and given another the action stops before it asks the API as well (exit 2). |
 | `top-n` | `3` | How many reviewers to recommend and request. At least 2. It also bounds what the action asks on a PR in all, over all of its runs; see "Behaviour" for the cases in which it does not. |
 | `window-days` | `365` | How far back the history goes. |
 | `request-reviewers` | `true` | Also request the recommended reviewers. `false` posts the comment only. |
@@ -792,8 +901,13 @@ form the one `action.yml` uses.
   short wait before each try that follows, as what GitHub carried out can take
   a moment to show: found at either time, the write is taken as done and not
   sent again. A comment that GitHub carried out and shows later than that is
-  posted twice: two comments of this action are on the PR until a later run
-  that writes takes the older one out.
+  posted again, and once more should the second show as late: up to three
+  comments of this action are on the PR then, until a later run that writes
+  edits the newest and takes the older ones out. The PR is not read again in
+  that wait: closed, or at another head, by then, the comment goes up all the
+  same. The comment asks for no review itself — the requests were sent before
+  it, and are not sent again — and a run that comes for the PR finds it and
+  edits it.
   For an edit, landed is that the comment is listed again with the text of
   this run in it. An edit none of whose three tries was confirmed, nor found
   after any of them, fails the job: no other comment is edited and no second
@@ -803,7 +917,8 @@ form the one `action.yml` uses.
   then too: found, the write is taken as done; not found, the run fails on the
   failure that left it open. Can the comments not be read at such a moment,
   the job fails: better a red run than two comments. A review request is not
-  repeated blind either, on the same lines (next item).
+  repeated blind either, on the same lines (the item that begins "A review
+  request is not repeated blind").
 - Reviewers are requested **before** the comment is written, and the comment reports
   what actually happened. GitHub refuses a request for someone who is not a
   collaborator of the repository (HTTP 422); the comment then says who could not be
@@ -814,10 +929,11 @@ form the one `action.yml` uses.
   answer, or to be told "later": the action reads the PR's list of requested
   reviewers — after the last try as well, once more after a short wait before
   each try that follows, and after a try that is refused when an earlier one
-  got no answer. The PR itself is not read again before a try that follows:
-  closed, a draft again, or pushed over in those few seconds, the request is
-  sent all the same — one notification, for the PR as it was a moment before
-  (`DESIGN.md` §11). On it, the request counts as made, and the log says that the
+  got no answer. Before that try is sent the PR itself is read again as well:
+  closed, a draft again, pushed over, or made to target another branch in
+  those seconds, no more is requested on this run and no comment is posted
+  (the item that begins "A request takes time"). On the list, the request
+  counts as made, and the log says that the
   answer did not confirm it. Not on it, the reviews are read before the
   request is sent again: GitHub takes a reviewer off the list as soon as they
   submit one, so one who reviewed in the meantime is off it though the request
@@ -876,6 +992,24 @@ form the one `action.yml` uses.
   reviewer whose request could not be confirmed holds a place while the comment
   is up, landed or not, and may be asked once more when a later run finds
   nothing left of the request.
+- A request takes time, and gh waits before it sends a failed one again. So
+  once a request was sent, the PR is read once more before each reviewer that
+  follows — asked for or not — and before a request that is sent again after a
+  wait; who has submitted a review is read again with it. And once more before
+  the comment, which reports on the requests: a run that asked for nobody
+  reads nothing more there. Closed, or a draft again, by then: the run ends
+  there, with nothing more requested and no comment, and exit 0 — as for a PR
+  found closed at the start. At another head, or made to target another
+  branch: the same, and exit 1, with a message that says what changed. The
+  reviewers were chosen for the PR as it was read, and a request cannot be
+  taken back. The people asked for before are on the PR's list, and the next
+  run finds them there; the log names them, and those whose request it could
+  not confirm. A push starts a run of its own, which recommends for the new
+  head. A change of the base branch starts none: the job is to be run again by
+  hand. The tip of the base branch is not compared at these readings: on a
+  busy branch it moves every few minutes, and stopped for every move a run
+  would fail as a rule. Should the PR not be readable at such a moment, the
+  job fails, before anything more is requested or posted.
 - A comment that cannot be posted fails the job (exit 1) rather than letting a run
   pass that posted nothing. When reviewers were asked for on that run, the log
   names them, and those whose request it could not confirm. Of the record it
@@ -894,49 +1028,44 @@ form the one `action.yml` uses.
   them earlier, which saves a job.
 - A PR that is not open any more when the action gets to it gets nothing either.
   The action reads the PR as it is then, not as it was when the run started; under
-  `workflow_run` a run can wait a long time for its turn. It reads the PR once
-  more right before its first write, as reading the files and scoring them takes
-  a while: closed, or a draft again, by then, nothing is written. With a new head
-  by then, the files of that head are read and scored instead, and the same for
-  another base branch or for a move of the base branch's tip — a PR stacked on
-  another, with the one below merged meanwhile, is another diff. The tip of the
-  base branch is read from the API three to eleven times in a run: once at the
-  start, and once or twice with each of up to five readings of the PR. The
-  first time, before any file is read, the PR is read and the tip of its branch
-  after it; a tip that cannot be read — the branch gone, or its tip come back
-  as no commit SHA — fails the job (exit 1) there and then. After that the tip
-  is read first and the PR after it, so that a new head, the draft mark,
-  another branch, or closed, all between the two, are in the reading gone
-  by when the run decides what to do, and not only after it. Such a failure is
-  raised only once the PR has been read — and so is one `gh` gave up retrying,
-  every reading but the one after the PR being tried again as usual: closed by
-  then, the run ends as above and writes nothing; otherwise the job fails
-  (exit 1), nothing written. A PR
-  made to target another branch in the meantime has the tip of that branch read
-  after it, and is read once more. Then, the PR open still and on the same
-  branch still, the tip is read once more, in one try and without waiting: the
-  PR's reading lies between two of the tip's, so a tip moved while the PR was
-  being read is seen, and the reading gone by instead of written. Should that
-  try fail in a way `gh` would retry — no answer, a 5xx, a rate limit — the
-  reading before it stands and a note says that the branch may have moved since;
-  each further try, and the wait before it, would be time for the PR to change
-  behind the reading of it the run goes by. The branch gone, or its tip no
-  commit SHA, fails the run as at the start. A branch that is gone is named,
-  with the reason left open, as the API answers 404 as well where the token may
-  not read what it asked for: "is not there, or is not to be read with this
-  token (GitHub says 404)". A PR with no files costs the readings of the files
-  and nothing more: the commit history, the review records, the load and the
-  comments are read only once files have been seen. The
+  `workflow_run` a run can wait a long time for its turn. It reads the PR again
+  after its files were read and scored, which takes a while: closed, or a draft
+  again, by then, nothing is written. With a new head by then, the files of
+  that head are read and scored instead, and the same for another base branch
+  or for a move of the base branch's tip — a PR stacked on another, with the
+  one below merged meanwhile, is another diff. Each reading of the PR is one
+  request to the API, answered for the PR and for where the branch it targets
+  is at, as of one moment: asked in two requests, the PR would have the time
+  between them to change behind a reading that is none the wiser. Nothing is
+  required of the branch of a PR that is not open, as it is usually gone since
+  and GitHub says nothing of it then, not even its name. For an open one, a
+  branch that cannot be read — gone, or its tip come back as no commit SHA —
+  fails the job (exit 1) there and then: it is named where an earlier reading
+  of this run heard its name, and on a first reading, where GitHub's answer is
+  the same were the branch not to be read with the token, the message says
+  that it is one or the other. A request that fails in a way `gh` retries — no
+  answer, a 5xx, a rate limit — is tried up to three times in all, with a wait
+  before each try that follows; an answer with an error in it is not tried
+  again, as it would come the same. The PR is read twice in a run that
+  requests no reviewer: at the start, and after its files — the last reading
+  before the comment. It is read once more with each further reading of its
+  files and, where reviewers are requested, before each request that follows
+  a first and once more before the comment ("A request takes time"). A PR with
+  no files costs the readings of the files and nothing more: the commit
+  history, the review records, the load and the comments are read only once
+  files have been seen. The
   files are read at most five times. Should the PR have
   changed under every one of the five readings, nothing is written and the job
   fails (exit 1) instead of passing: no run is sure to come for the last change,
   so a green run would be the last word on the PR. A reading that comes to
   nothing — no files, or nobody to recommend — does not end the run there: the PR
-  is read again in the same way, and a new head is read and scored. A push in
+  is read again in the same way, and a new head is read and scored. GitHub
+  counting changed files and its list of them coming back empty is not a PR
+  without files, and is read again the same way; empty at the fifth reading as
+  well, the job fails (exit 1), nothing written. A push in
   the moment between the last reading of the PR and the write is not caught, nor
-  a move of the tip between its last reading and the write — where that last
-  reading of the tip could not be had, between the one before it. Who has submitted a
-  review is read after the files and before that last read of the PR, once more
+  a move of the tip between its last reading and the write. Who has submitted a
+  review is read after the files and before the PR is read again, once more
   with each further reading: a review submitted while the files were read takes
   the reviewer off the PR's list of requested reviewers, so going by the list
   alone would have them asked for the review they just gave, and read before the
@@ -951,7 +1080,10 @@ form the one `action.yml` uses.
   repository."
 - A `pull-request-number` that is not one (`0`, `#12`, a number with a leading
   zero, digits of another script) stops the action with a message that quotes it,
-  before the API is asked.
+  before the API is asked. So does one that is not the PR of the event on
+  `pull_request` and `pull_request_target` (exit 2): the commit on disk is the
+  base of that PR as the event had it, and another number would be scored
+  against another's branch.
 - `pull_request` instead of `pull_request_target` works only for PRs from branches
   of the same repository. For PRs from forks `GITHUB_TOKEN` is read-only there, and
   the action stops with a message that says so.
@@ -1132,8 +1264,36 @@ The default branch of the fork was back to what it was within fifteen
 minutes; the test branches are deleted and the nine test PRs are closed,
 with no comment and no review request on them.
 
-**The lookup as it is now, read-only, on a laptop** (2026-11-27). Its script,
-taken word for word from the file above, was given the run number and the head
+**The lookup, read-only, on a laptop** (2026-11-28). Its script, taken word
+for word from the file above, was given the run number and the head commit of
+67 real runs of `pull_request` events in apache/tsfile and apache/iotdb, which
+is what the signal's runs are; 73 readings in all, as a run that is among the
+newest and among the PRs closed since is read in both groups. Of the first
+repository: one run per head commit among its newest 300 runs, which come to
+36, and the runs of 6 PRs closed since, all 6 among the 36. Of the second: 25
+in the same way, of the 26 head commits among its newest 300 runs, and the runs
+of 6 PRs closed since, none of them among the 25. It named a PR for 18 — 17
+from another repository, 1 from a branch of the repository — and for each
+GitHub's record of that PR agreed on every point: the head commit is the run's,
+on the run's branch, in the repository the run's head is in; the PR is open,
+and was opened no later than the run was created. It named none for the other
+49, and said why: for 34 the PR has been pushed over since the run (the one PR
+on the branch no longer has the run's head commit), and for 15 the PR was
+closed or merged after the run was created. Each answer was set against the
+listing, read again page by page and weighed by the same rule, and none
+differed. No listing had a PR twice, two PRs on the run's branch, a PR opened
+after the run on it, or one closed before the run that has the run's head
+commit now. So `several` and `unknown` were not met with, and neither rule of
+the rival was called for; and the changes made to the step since `a3c9b52` —
+the rival closed before the run that has the run's head commit now, failing on
+a PR the listing answers two ways of, and on a time that is not on the
+calendar — changed no answer on these runs. They are covered by tests; the
+rival besides by a read-only look at the PRs of the two repositories that share
+a head branch (`DESIGN.md` §11). Weighed by the rule of `a3c9b52`, the 73
+listings gave the same answers. It exited 0 each time.
+
+**Before that, on 2026-11-27, the script as it stood at `a3c9b52`**, with
+none of those three changes, was given the run number and the head
 commit of 70 real runs of `pull_request` events in apache/tsfile and
 apache/iotdb — which is what the signal's runs are — 79 readings in all. Of
 the first repository: one run per head commit among its newest 300 runs, which
@@ -1156,8 +1316,8 @@ covered by tests; the rival besides by a read-only look at the PRs of the two
 repositories that share a head branch (`DESIGN.md` §11). Weighed by the rule of
 `b1d09ad`, the 79 listings gave the same answers. It exited 0 each time.
 
-**Before that, on the same day, the script as it stood at `b1d09ad`**, without
-those three changes, was given 74 runs in the same way: of the first
+**Before that, earlier the same day, the script as it stood at `b1d09ad`**,
+without those three changes, was given 74 runs in the same way: of the first
 repository, 40 of the newest runs, one per head commit, and the runs of 6 PRs
 closed since; of the second, the 26 newest there are, one per head commit, and
 the runs of 6 PRs closed since; four runs among them twice. It named a PR for
@@ -1205,8 +1365,9 @@ included.
 nothing more, read the run by its number and searched the PRs by the head
 commit. That is what `find` asks for: it has no `contents: read` and checks
 nothing out. The listing `find` makes now — the PRs of the repository whose
-head is a branch of a given owner, open and closed alike — is another call of
-the same API, and was tried on a laptop only.
+head is a branch of a given owner, open and closed alike — is another call, of
+the REST API and not of the search, with a rate limit of its own; it was
+tried on a laptop only.
 
 Not run on GitHub so far:
 
@@ -1221,32 +1382,41 @@ Not run on GitHub so far:
 - What changed after `af4c357`: `reopened` as a trigger; the lookup step as
   it keeps every PR that was open on the run's branch when the run was
   created, whatever head it has now, as it leaves out PRs opened after the run
-  was created, as it names nobody for a PR whose head repository is not
-  named, and as it fails on a line of the answer that is not as expected —
-  since then also as it keeps a rival, as it counts a PR met twice once, and
-  as it fails on a page that is not a list and on a field not as the API gives
-  it; the
+  was created, and as it names nobody for a PR whose head repository is not
+  named; since then as it keeps a rival, as it counts a PR met twice once, and
+  as it fails on a line, a page or a field of the answer not as the API gives
+  it; since 2026-11-28 as the rival is of two kinds — a PR opened after the
+  run, whatever its state and head now, and one closed before the run that has
+  the run's head commit now —, as the step fails where the listing answers two
+  ways of one PR, and as it fails on a time that is not on the calendar; the
   `timeout-minutes` on the `pull_request_target` example; and in the action
-  the fifth reading of the files and the reading of the PR after a reading
-  that came to nothing, the count of the reviewers asked in one run towards
-  `top-n`, the reading of who has submitted a review after the files and
-  before the last reading of the PR, the tip of the base branch read before
-  the PR on every reading but the first and once more after it, in one try,
-  the place held for one who has reviewed where this action cannot say whether
-  its request reached them, and nothing read but the files for a PR that has
-  none, the reconciliation of a review
-  request with the PR's list of requested reviewers — read again after the
-  wait before each new try, and once more after a try that is refused — with
-  the reviews read before the request is sent again, the place held for a
-  request that could not be confirmed, which stays with one seen on that list
-  at any reading of the PR in the run, the comments listed again before an
-  edit is sent again, the failure on a comments page that names no next
-  cursor, the edit of an earlier comment when the newest is gone, and the
-  lines the log prints when a run ends without its comment.
+  the fifth reading of the files and the reading of the PR after a reading of
+  the files that came to nothing, the count of the reviewers asked in one run
+  towards `top-n`, the reading of who has submitted a review after the files
+  and before the reading of the PR that follows, the place held for one who
+  has reviewed where this action cannot say whether its request reached them,
+  nothing read but the files for a PR that GitHub counts no file on, the
+  reconciliation of a review request with the PR's list of requested reviewers
+  — read again after the wait before each new try, and once more after a try
+  that is refused — with the reviews read before the request is sent again,
+  the place held for a request that could not be confirmed, which stays with
+  one seen on that list at any reading of the PR in the run, the comments
+  listed again before an edit is sent again, the failure on a comments page
+  that names no next cursor, the edit of an earlier comment when the newest is
+  gone, and the lines the log prints when a run ends without its comment;
+  since 2026-11-28 also the PR and the tip of its branch read in one request;
+  the PR read again before each review request that follows a first, before
+  one sent again after a wait, and before the comment, with who has submitted
+  a review read again with it; the failure on an answer of GraphQL that has
+  errors in it, on a field of the PR in another shape than the API's, on an
+  empty list of files where GitHub counts files, and on a number given that is
+  not the PR of the event; and a PR closed or merged whose branch is gone.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
-  longer the PR's is tested; that a re-run keeps the event it was started with
-  is GitHub's part, read in its documentation and not tried.
+  longer the PR's is tested. GitHub's documentation says that a re-run goes by
+  the commit and the ref of the original event and by the rights of whoever
+  set it off first; whether the rest of the event is kept as it was, the base
+  branch of the PR among it, it does not say, and no run has tried.
 
 Two things have not run on any trigger: a review request that succeeds, as the
 fork has no collaborators; and a PR from another repository on `pull_request`,
@@ -1264,7 +1434,7 @@ How each of that is covered:
   the real `gh` against a fake API, which answers as GitHub does to the run
   and to the listing by head, page by page. What GitHub answers to a real run
   is not in those tests; the step has been run by hand on real data ("The
-  lookup as it is now, read-only").
+  lookup, read-only, on a laptop").
 - The triggers, and which file has to be on which branch: only by tests that
   compare the workflow files with what they should be. That `reopened` fires,
   and is handled as `opened` is, no run has shown.

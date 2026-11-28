@@ -65,6 +65,14 @@ class FakeGitHub:
         # commits reachable from one ref, keyed by what the `sha` parameter asks
         # for; any other ref answers 404, as it does on GitHub
         self.commits_by_ref: dict[str, list[dict]] = {}
+        # where each branch is at, by name: what GraphQL answers as the target of a
+        # pull request made to it. None for a branch that is there and has no tip
+        # to read; a branch not in it is gone since, or not to be read
+        self.tips: dict[str, str | None] = {}
+        # fields of the pull request's answer as a test gives them, in place of
+        # those the fake would answer: any JSON, for one that comes back in
+        # another shape than the API's
+        self.pull_node: dict = {}
         # merged PRs, GraphQL node shape
         self.merged: list[dict] = []
         self.merged_files: dict[int, list[str]] = {}   # for PRs with more than 100 files
@@ -81,11 +89,9 @@ class FakeGitHub:
         self.on_files = None
         # Called before each page of the reviews of the pull request is read, for the same purpose.
         self.on_reviews = None
-        # Called before the commits of a branch are listed by name (`sha=`), one
-        # per page: how the tip of the branch the pull request targets is read.
-        # Not for the listing with a window that the identity scan makes, which
-        # asks by a commit's SHA as well.
-        self.on_tip = None
+        # Called before each reading of the pull request — one GraphQL request, for the
+        # pull request and for where the branch it targets is at.
+        self.on_pr = None
         # Called before each page of the listing of the pull requests is cut: a
         # test changes the listing here, as one changes while its pages are read.
         self.on_listing_page = None
@@ -101,6 +107,9 @@ class FakeGitHub:
         self.drop_answer = ""        # path substring: a write to it is done, but not answered
         self.drop_after = 0          # ... the (drop_after + 1)-th one: those before are answered
         self.query_status = None     # (text of a GraphQL query) -> status to answer instead, or None
+        # What a GraphQL query is answered instead: (text of the query, body) -> (status, any JSON), or None
+        # to answer as the API would — for an answer with errors, or one in another shape.
+        self.graphql_as = None
         self.silent_on_author = False   # comments come back without viewerDidAuthor
         self.requests: list[tuple[str, str, object]] = []  # (method, path, parsed body | None)
 
@@ -207,6 +216,33 @@ class FakeGitHub:
     def _listed_reviewers(self) -> list[dict]:
         return [{"login": self.requested_as.get(r, r)} for r in self.pull["requested_reviewers"]]
 
+    def _pull_request(self) -> dict:
+        """The pull request as one GraphQL request answers for it: itself, and
+        where the branch it targets is at."""
+        pull = self.pull
+        state = {"open": "OPEN", "closed": "CLOSED", "merged": "MERGED"}.get(pull.get("state", "open"),
+                                                                             pull.get("state"))
+        base = pull.get("base_ref", "main")
+        if base not in self.tips:
+            base_ref = None            # gone since, or not to be read with this token
+        else:
+            tip = self.tips[base]
+            base_ref = {"name": base, "target": None if tip is None else {"oid": tip}}
+        return {
+            "state": state,
+            "isDraft": pull.get("draft", False),
+            "createdAt": pull["created_at"],
+            "changedFiles": pull["changed_files"],
+            "author": {"login": pull["user"], "__typename": pull.get("user_type", "User")},
+            "baseRef": base_ref,
+            "headRefOid": pull.get("head_sha", HEAD_SHA),
+            "reviewRequests": {
+                "pageInfo": {"hasNextPage": False},
+                "nodes": [{"requestedReviewer": r} for r in self._listed_reviewers()],
+            },
+            **self.pull_node,
+        }
+
     def _pull_files(self, m, parsed, query, body):
         number = int(m.group(1))
         if self.on_files:
@@ -249,8 +285,6 @@ class FakeGitHub:
         return 200, {"requested_reviewers": self._listed_reviewers()}, ""
 
     def _commits(self, m, parsed, query, body):
-        if self.on_tip and query.get("sha") and query.get("per_page") == ["1"]:
-            self.on_tip()
         if query.get("sha"):
             ref = query["sha"][0]
             if ref not in self.commits_by_ref:
@@ -309,8 +343,15 @@ class FakeGitHub:
         text = body.get("query", "")
         if self.query_status and (status := self.query_status(text)):
             return status, _error(status, f"injected {status}"), ""
+        if self.graphql_as and (other := self.graphql_as(text, body)) is not None:
+            return other[0], other[1], ""
         repository = {}
-        if "comments(first: 100" in text:
+        if "baseRef {" in text:
+            # The pull request, and where the branch it targets is at.
+            if self.on_pr:
+                self.on_pr()
+            repository["pullRequest"] = self._pull_request()
+        elif "comments(first: 100" in text:
             # What GitHub says about the author is said for the token that asks.
             mine = {self.token_login.lower(), f"{self.token_login.lower()}[bot]"}
             start = int(body.get("after") or 0)
