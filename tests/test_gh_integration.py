@@ -984,7 +984,7 @@ def test_action_reports_requests_that_failed(scenario):
             "(Reviews may only be requested from collaborators. (HTTP 422)); "
             "add @BobHu in the Reviewers box.") in body
     assert REQUESTED not in body                    # never claims what did not happen
-    assert body.endswith("\n" + record("alice", "carol"))   # BobHu was not asked: he is not on the record
+    assert body.endswith("\n" + record("alice", "carol"))   # BobHu was not asked: they are not on the record
 
 
 @pytest.mark.parametrize("top_n, asked", [(3, ORDER), (4, ORDER + ["frank"])])
@@ -993,7 +993,7 @@ def test_action_lets_nobody_take_the_place_of_a_reviewer_who_was_refused(scenari
     and is not named either: the recommendations were made before. The one
     refused takes no place in the record, so a later run has a place to give,
     to whoever ranks high enough then. With `top-n` 4 the fourth is asked for
-    his own sake: he is a candidate, only not among the three."""
+    their own sake: they are a candidate, only not among the three."""
     repo = Path(os.environ["GITHUB_WORKSPACE"])
     for i in range(2):
         _commit(repo, "frank", "frank@x", f"java/a/frank-{i}.java")   # below carol: fourth
@@ -1129,8 +1129,8 @@ def test_action_names_those_it_could_not_confirm_when_it_cannot_tell_whether_a_r
     """The request for alice got no answer that confirms it, and the list said
     each time that it did not land — it may have landed late all the same. The
     next request, for BobHu, leaves it not known either way, and that ends the
-    run. No comment follows, so the log names alice as well: she may have been
-    asked, and nothing holds her place."""
+    run. No comment follows, so the log names alice as well: they may have been
+    asked, and nothing holds their place."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
     scenario.fail_queue.append(("requested_reviewers", 502, 3))            # alice: three tries, none carried out
     scenario.drop_answer, scenario.drop_after = "requested_reviewers", 3   # BobHu's: carried out, not answered
@@ -1875,7 +1875,7 @@ def test_action_weighs_pending_reviews(scenario):
 
 def test_action_does_not_count_the_reviews_this_pull_request_is_waiting_on(scenario):
     """The first run requested alice. Were the requests this PR itself holds to
-    count as her workload, the next run on the same modules would demote her
+    count as their workload, the next run on the same modules would demote them
     and, ranks being close, request other people on top: one push, one more
     reviewer."""
     scenario.open_prs = [{"number": NUMBER, "requested_reviewers": [{"login": "alice"}]}]
@@ -1994,8 +1994,8 @@ def test_action_does_not_request_who_reviews_while_the_files_are_read(scenario, 
 
 def test_action_asks_nobody_twice_over_runs_even_when_the_request_is_gone(scenario):
     """The first run asked all three. Since then BobHu's request was removed, as
-    GitHub does when he submits a review and as anybody may do by hand: the list
-    of requested reviewers then no longer says he was asked. The record at the
+    GitHub does when they submit a review and as anybody may do by hand: the list
+    of requested reviewers then no longer says they were asked. The record at the
     end of the action's comment does."""
     assert action.main() == 0                                   # the first run
     assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ORDER
@@ -2019,7 +2019,7 @@ def test_action_asks_no_more_reviewers_in_all_than_top_n(scenario, monkeypatch):
     monkeypatch.setenv("TOP_N", "2")
     assert action.main() == 0                                   # the first run: alice and BobHu
     scenario.requests.clear()
-    scenario.pull["requested_reviewers"].remove("alice")        # her request is gone since, as when she reviews
+    scenario.pull["requested_reviewers"].remove("alice")        # their request is gone since, as when they review
     scenario.open_prs = [{"requested_reviewers": [{"login": "alice"}]}] * 10   # busy elsewhere: last place now
     assert action.main() == 0                                   # after a push
     assert scenario.calls("POST", "requested_reviewers") == []
@@ -2085,7 +2085,7 @@ HELD = "Not asked, as this action asks at most 2 reviewers per pull request: @ca
 
 def _could_not_confirm(scenario, monkeypatch) -> None:
     """A run with `top-n` 2 in which the request for alice could not be confirmed:
-    three tries, each answered 502 and not carried out, and she not on the list
+    three tries, each answered 502 and not carried out, and they not on the list
     after any of them. BobHu is asked; the request log is emptied after it."""
     monkeypatch.setenv("TOP_N", "2")
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
@@ -2098,17 +2098,17 @@ def _could_not_confirm(scenario, monkeypatch) -> None:
 
 
 def _busy_elsewhere(scenario) -> None:
-    """Alice with ten open pull requests waiting on her: more than the action
-    takes off a candidate, so she is none now, and carol is at the top in her
-    place."""
+    """Alice with ten open pull requests waiting on them: more than the action
+    takes off a candidate, so they are none now, and carol is at the top in
+    their place."""
     scenario.open_prs = [{"requested_reviewers": [{"login": "alice"}]}] * 10
 
 
 def test_action_keeps_a_place_for_a_review_request_it_could_not_confirm(scenario, monkeypatch):
     """Not known whether the request landed — GitHub may make one and only the
     answer go astray — so alice is neither claimed as asked nor called one that
-    failed: the comment says what is known and what to do. Her place is kept
-    all the same, and she is set apart on the record for a later run to tell."""
+    failed: the comment says what is known and what to do. Their place is kept
+    all the same, and they are set apart on the record for a later run to tell."""
     _could_not_confirm(scenario, monkeypatch)
     body = scenario.comments[0]["body"]
     assert "Reviews requested from @BobHu." in body and NOT_CONFIRMED in body
@@ -2134,12 +2134,12 @@ def test_action_counts_a_request_it_could_not_confirm_on_this_run_towards_top_n(
     run makes for the next in the ranking could not be confirmed. That request
     takes a place as much as the one on the record does — it may have reached
     the person — so with `top-n` at 2 nobody is asked after it: carol, next in
-    the ranking, is passed over and named. Were the place hers, three people
+    the ranking, is passed over and named. Were the place theirs, three people
     would have been told with `top-n` at 2."""
     monkeypatch.setenv("TOP_N", "2")
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
     scenario.comments = [_old("alice")]                     # asked before; not at the top now
-    _busy_elsewhere(scenario)                               # BobHu and carol at the top in her place
+    _busy_elsewhere(scenario)                               # BobHu and carol at the top in alice's place
     scenario.fail_queue.append(("requested_reviewers", 502, 3))   # every try for BobHu: not carried out
     assert action.main() == 0
     assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["bobhu"] * 3
@@ -2169,16 +2169,16 @@ def test_action_keeps_a_place_for_a_request_whose_retry_is_refused(scenario, mon
     assert "Reviews requested from @BobHu." in body
     assert ("It is not known whether the review request for @alice reached GitHub (injected 502 (HTTP 502)); "
             "add @alice in the Reviewers box.") in body
-    assert "Could not request" not in body and "Not asked" not in body      # carol does not get her place
+    assert "Could not request" not in body and "Not asked" not in body      # carol does not get alice's place
     assert body.endswith("\n" + record("bobhu", unconfirmed=["alice"]))
     out = capsys.readouterr().out
     assert ("note: the review request for @alice was sent again after an answer that did not confirm the try "
             "before, and was refused this time (Reviews may only be requested from collaborators. (HTTP 422))"
             ) in out
-    # A later run finds her on the list: the first try landed after all. Asked,
-    # and nobody else is: her place stays hers, though she is not among the top.
+    # A later run finds them on the list: the first try landed after all. Asked,
+    # and nobody else is: their place stays theirs, though they are not among the top.
     scenario.pull["requested_reviewers"].append("alice")
-    scenario.open_prs = [{"requested_reviewers": [{"login": "alice"}]}] * 10   # carol at the top in her place
+    scenario.open_prs = [{"requested_reviewers": [{"login": "alice"}]}] * 10   # carol at the top in alice's place
     scenario.requests.clear()
     assert action.main() == 0
     assert scenario.calls("POST", "requested_reviewers") == []
@@ -2212,7 +2212,7 @@ def test_action_counts_a_request_as_made_when_its_retry_is_refused_and_the_list_
     def requested(*args):
         readings.append(1)
         if len(readings) <= 2:
-            scenario.reject_reviewers["alice"] = 422         # from here on, asking for her is refused
+            scenario.reject_reviewers["alice"] = 422         # from here on, asking for them is refused
             return set()                                     # not visible at once: GitHub's lists lag a little
         return real(*args)
 
@@ -2283,11 +2283,11 @@ def _reviewed_before_the_request_was_looked_for(scenario, login: str = "alice") 
 
 def test_action_does_not_ask_again_one_who_reviewed_before_the_request_could_be_found(scenario, capsys):
     """Off the list — GitHub takes a reviewer off it the moment they review —
-    the request would be sent again, and she would be told once more of a pull
-    request she has just reviewed. The reviews are read as well: she is among
-    them, and the request is not sent again. Said as one who reviewed, and on
-    the record as one whose request is not known to have landed: it did reach
-    her here, and her place is kept."""
+    the request would be sent again, and they would be told once more of a pull
+    request they have just reviewed. The reviews are read as well: theirs is
+    among them, and the request is not sent again. Said as one who reviewed, and
+    on the record as one whose request is not known to have landed: it did reach
+    them here, and their place is kept."""
     _reviewed_before_the_request_was_looked_for(scenario)
     assert action.main() == 0
     assert [body for _, body in scenario.calls("POST", "requested_reviewers")] == \
@@ -2304,12 +2304,12 @@ def test_action_does_not_ask_again_one_who_reviews_while_the_action_waits_to_ask
     so; the wait before the second try is when the person asked for reviews on
     their own. Sent again, they would be told once more. The reviews are read
     after the wait as the list is. That the request did not reach them is not
-    to be seen — the first try left it open —, and her place is kept."""
+    to be seen — the first try left it open —, and their place is kept."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: scenario.reviews.append(
         {"user": {"login": "alice"}, "state": "APPROVED"}))
     scenario.fail_queue.append(("requested_reviewers", 502, 1))
     assert action.main() == 0
-    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ORDER   # hers: not carried out
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ORDER   # alice's: not carried out
     assert len(scenario.reviews) == 1               # the one wait, before the second try that is not sent
     body = scenario.comments[0]["body"]
     assert "Reviews requested from @BobHu and @carol. Already reviewed: @alice." in body
@@ -2320,12 +2320,12 @@ def test_action_does_not_ask_again_one_who_reviews_while_the_action_waits_to_ask
 
 def test_action_keeps_the_place_of_one_who_reviewed_before_the_request_could_be_found_on_a_later_run(scenario):
     """A second run on the pull request of the test before, after a push: alice
-    is no candidate now — more reviews wait on her elsewhere than the action
-    takes —, and frank is third. The record sets her apart as one whose request
-    is not known to have landed; she is among the reviewers, so her place stays
-    hers: frank is not asked, and three people have been told of the pull
-    request in all. Off the record, as she was, the place was free, and frank
-    would have been the fourth."""
+    is no candidate now — more reviews wait on them elsewhere than the action
+    takes —, and frank is third. The record sets alice apart as one whose
+    request is not known to have landed; they are among the reviewers, so their
+    place stays theirs: frank is not asked, and three people have been told of
+    the pull request in all. Off the record, as alice was, the place was free,
+    and frank would have been the fourth."""
     _frank_as_the_fourth(scenario, Path(os.environ["GITHUB_WORKSPACE"]))
     as_it_is = scenario.route                                       # the API as it is: the request is answered
     _reviewed_before_the_request_was_looked_for(scenario)
@@ -2341,8 +2341,8 @@ def test_action_keeps_the_place_of_one_who_reviewed_before_the_request_could_be_
     body = scenario.comments[0]["body"]
     assert "Already requested: @BobHu and @carol. Not asked, as this action asks at most 3 reviewers per pull " \
            "request: @frank." in body
-    assert "Could not request" not in body and "Already reviewed" not in body   # she is no candidate, so not in the table
-    assert body.endswith("\n" + record("bobhu", "carol", "alice"))   # her place is hers: on the record among the asked
+    assert "Could not request" not in body and "Already reviewed" not in body   # alice is no candidate, so not in the table
+    assert body.endswith("\n" + record("bobhu", "carol", "alice"))   # the place is alice's: on the record among the asked
 
 
 def test_action_counts_one_who_reviewed_before_the_request_could_be_found_towards_top_n(scenario, monkeypatch, capsys):
@@ -2354,7 +2354,7 @@ def test_action_counts_one_who_reviewed_before_the_request_could_be_found_toward
     people would have been told with `top-n` at 2."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [_old("alice")]                     # asked before; not at the top now
-    _busy_elsewhere(scenario)                               # BobHu and carol at the top in her place
+    _busy_elsewhere(scenario)                               # BobHu and carol at the top in alice's place
     _reviewed_before_the_request_was_looked_for(scenario, "bobhu")
     assert action.main() == 0
     assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["bobhu"]   # carol: not asked
@@ -2368,7 +2368,7 @@ def test_action_counts_one_who_reviewed_before_the_request_could_be_found_toward
 def test_action_names_one_who_reviewed_before_the_request_could_be_found_when_the_comment_is_not_posted(
         scenario, capsys):
     """The run fails after it asked — the comment is refused —, so the record
-    is not up. The log names her, and says that the next run finds her among
+    is not up. The log names alice, and says that the next run finds them among
     the reviewers, by which no place is held."""
     _reviewed_before_the_request_was_looked_for(scenario)
     scenario.comment_status = 403
@@ -2415,8 +2415,8 @@ def test_action_fails_when_it_cannot_tell_whether_one_who_is_off_the_list_has_re
 
 def test_action_counts_a_request_that_landed_after_the_last_reading_once_a_later_run_sees_it(scenario, monkeypatch, capsys):
     """The request landed after the list was read for the last time. A later run
-    finds alice on the list: asked after all. Her place stays hers, so that no
-    more are asked than `top-n` — were she passed over as one somebody else put
+    finds alice on the list: asked after all. Their place stays theirs, so that
+    no more are asked than `top-n` — were they passed over as one somebody else put
     there, carol would be asked, and three would have been told."""
     _could_not_confirm(scenario, monkeypatch)
     scenario.pull["requested_reviewers"].append("alice")        # it landed, after all
@@ -2438,7 +2438,7 @@ def test_action_counts_as_asked_one_it_could_not_confirm_once_they_have_reviewed
     scenario.reviews = [{"user": {"login": "alice"}, "state": "APPROVED"}]
     _busy_elsewhere(scenario)
     assert action.main() == 0
-    assert scenario.calls("POST", "requested_reviewers") == []  # carol, at the top now, is not asked in her place
+    assert scenario.calls("POST", "requested_reviewers") == []  # carol, at the top now, is not asked in alice's place
     body = scenario.comments[0]["body"]
     assert "Already requested: @BobHu." in body and HELD in body and "Already reviewed" not in body
     assert body.endswith("\n" + record("bobhu", "alice"))
@@ -2448,7 +2448,7 @@ def test_action_counts_as_asked_one_it_could_not_confirm_once_they_have_reviewed
 def test_action_asks_again_for_one_it_could_not_confirm_when_nothing_is_left_of_the_request(
         scenario, monkeypatch, capsys, dry_run):
     """Neither on the list nor among the reviewers: nothing came of the request,
-    as far as can be seen. The place is free again, and she is asked for like
+    as far as can be seen. The place is free again, and they are asked for like
     any other candidate — the request may have landed and been taken off since
     without a review; nothing tells. The dry run keeps to the places as well."""
     _could_not_confirm(scenario, monkeypatch)
@@ -2468,7 +2468,7 @@ def test_action_asks_again_for_one_it_could_not_confirm_when_nothing_is_left_of_
         body = scenario.comments[0]["body"]
         assert "Reviews requested from @alice. Already requested: @BobHu." in body and NOT_CONFIRMED not in body
         assert body.endswith("\n" + record("bobhu", "alice"))
-        # Asked on this run, she is on the list for that: not the earlier request seen at last.
+        # Asked on this run, they are on the list for that: not the earlier request seen at last.
         assert "the review request an earlier run could not confirm for @alice is to be seen" not in out
 
 
@@ -2510,10 +2510,10 @@ def _gone_between(scenario, login: str, state: str = "") -> None:
 def test_action_does_not_ask_again_one_who_reviewed_between_the_listing_of_the_reviews_and_the_last_reading(
         scenario, capsys):
     """Alice was requested by hand, so is on no record of this action, and
-    submits her review in that moment. On neither the reviews, listed before she
-    did, nor the list, read after, she would be asked for the review she just
-    gave. The list as read before the files were read has her on it: asked for
-    already."""
+    submits their review in that moment. On neither the reviews, listed before
+    they did, nor the list, read after, they would be asked for the review they
+    just gave. The list as read before the files were read has them on it:
+    asked for already."""
     scenario.pull["requested_reviewers"] = ["alice"]
     _gone_between(scenario, "alice", "APPROVED")
     assert action.main() == 0
@@ -2526,12 +2526,12 @@ def test_action_does_not_ask_again_one_who_reviewed_between_the_listing_of_the_r
 
 def test_action_keeps_the_place_of_one_who_reviewed_between_the_listing_of_the_reviews_and_the_last_reading(
         scenario, monkeypatch, capsys):
-    """An earlier run could not confirm its request for alice; it landed. She
-    submits her review in the moment between the listing of the reviews and the
-    last reading of the pull request, and is no longer among the top. Gone by
-    those two, her place would be carol's, and three people would be told with
-    `top-n` at 2. The list of requested reviewers as read before the files were
-    read has her on it: the request landed, and the place stays hers."""
+    """An earlier run could not confirm its request for alice; it landed. They
+    submit their review in the moment between the listing of the reviews and
+    the last reading of the pull request, and are no longer among the top. Gone
+    by those two, their place would be carol's, and three people would be told
+    with `top-n` at 2. The list of requested reviewers as read before the files
+    were read has them on it: the request landed, and the place stays theirs."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
     scenario.pull["requested_reviewers"] = ["bobhu", "alice"]
@@ -2548,8 +2548,8 @@ def test_action_keeps_the_place_of_one_who_reviewed_between_the_listing_of_the_r
 def test_action_does_not_ask_again_one_whose_request_was_taken_off_between_the_listing_of_the_reviews_and_the_last_reading(
         scenario, capsys):
     """BobHu was requested by hand, and the request is taken off in that moment
-    — somebody with a say in it did not want him asked. Gone by the list as
-    read last, he would be asked for the review that was just un-asked for."""
+    — somebody with a say in it did not want them asked. Gone by the list as
+    read last, they would be asked for the review that was just un-asked for."""
     scenario.pull["requested_reviewers"] = ["BobHu"]
     _gone_between(scenario, "BobHu")
     assert action.main() == 0
@@ -2571,8 +2571,8 @@ def _while_the_reviews_are_listed(scenario, change) -> None:
 
 
 def test_action_does_not_ask_one_who_was_put_on_the_list_while_the_reviews_are_listed(scenario, capsys):
-    """Alice is put on the list in that moment — in the Reviewers box. She is
-    waited for already: not asked again. The list as read last has her on it."""
+    """Alice is put on the list in that moment — in the Reviewers box. They are
+    waited for already: not asked again. The list as read last has them on it."""
     _while_the_reviews_are_listed(scenario, lambda: scenario.pull["requested_reviewers"].append("alice"))
     assert action.main() == 0
     assert _asked(scenario) == ["bobhu", "carol"]
@@ -2584,10 +2584,10 @@ def test_action_does_not_ask_one_who_was_put_on_the_list_while_the_reviews_are_l
 def test_action_counts_a_request_it_could_not_confirm_as_landed_by_the_last_reading_only(
         scenario, monkeypatch, capsys):
     """An earlier run could not confirm its request for alice. The list, read
-    at the start, does not have it; she is put on it while the reviews are
+    at the start, does not have it; they are put on it while the reviews are
     listed — the request may have landed late, or somebody may have asked for
-    her by hand. By the list as read last the place is hers, and stays hers
-    though she is no longer among the top: gone by that list, carol would be
+    them by hand. By the list as read last the place is theirs, and stays
+    theirs though they are no longer among the top: gone by that list, carol would be
     asked in it, and three people would have been told with `top-n` at 2."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
@@ -2604,10 +2604,10 @@ def test_action_counts_a_request_it_could_not_confirm_as_landed_by_the_last_read
 
 def test_action_keeps_what_it_saw_on_the_list_over_another_reading_of_the_files(scenario, monkeypatch, capsys):
     """An earlier run could not confirm its request for alice. The first reading
-    of the pull request has her on the list: it landed. Then the pull request is
+    of the pull request has them on the list: it landed. Then the pull request is
     pushed to, and the request taken off by hand, before it is read again — its
     files are read once more in between. Gone by both readings that bound that
-    reading, her place would be carol's, and three people would be told with
+    reading, their place would be carol's, and three people would be told with
     `top-n` at 2. Seen on the list at one reading is on it for the run."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
@@ -2631,8 +2631,8 @@ def test_action_keeps_what_it_saw_on_the_list_over_another_reading_of_the_files(
 def test_action_keeps_what_it_saw_on_the_list_at_a_reading_in_between(scenario, monkeypatch, capsys):
     """As above, with a third reading of the pull request. Alice is on the list
     at neither end — not at the first reading, not at the last — only at the
-    one in between: put on and taken off while her files were read twice. Kept
-    would be the first and the last only, her place would be carol's. Seen at
+    one in between: put on and taken off while the files were read twice. Kept
+    would be the first and the last only, their place would be carol's. Seen at
     one reading is on it for the run."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [_old("bobhu", unconfirmed=["alice"])]
@@ -2682,7 +2682,7 @@ def test_action_tells_what_became_of_an_unconfirmed_request_on_a_run_that_asks_n
 
 def test_action_takes_one_asked_for_again_on_a_later_run_as_asked(scenario, monkeypatch, capsys):
     """Two comments of this action: the earlier one could not confirm a request
-    for alice, the later one asked for her. Asked, and nothing left to tell."""
+    for alice, the later one asked for them. Asked, and nothing left to tell."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [{**_old(unconfirmed=["alice"]), "id": 53}, _old("alice", "bobhu")]
     assert action.main() == 0
@@ -3521,7 +3521,7 @@ def test_action_holds_the_place_of_a_request_an_earlier_run_could_not_confirm_on
 
 def test_action_finds_on_the_list_who_a_run_that_stopped_asked(scenario, capsys):
     """The run before asked alice, and stopped: the pull request got a new
-    head. Its comment keeps the record; the next run finds her on the pull
+    head. Its comment keeps the record; the next run finds them on the pull
     request's list of requested reviewers as well, asks for the other two, and
     edits that comment in place, the record kept."""
     _after_the_first_request(scenario, lambda: scenario.pull.update(head_sha="f" * 40))
@@ -3598,9 +3598,9 @@ def test_action_fails_when_the_pull_request_cannot_be_read_before_a_request_is_s
 
 def test_action_does_not_send_a_request_again_that_the_reading_before_it_finds_on_the_list(
         scenario, monkeypatch, capsys):
-    """The first try of the request for alice was not confirmed, and she was on
+    """The first try of the request for alice was not confirmed, and they were on
     neither list at the asking after it nor at the one after the wait. The
-    reading of the pull request before the try again finds her requested — a
+    reading of the pull request before the try again finds them requested — a
     request can take a moment to show. It landed: it is not sent again."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
     scenario.fail_queue.append(("requested_reviewers", 502, 1))   # the first try for alice: not confirmed
@@ -3764,9 +3764,9 @@ def test_action_fails_when_it_cannot_read_the_pull_request_again_before_its_comm
 
 
 def test_action_does_not_request_one_who_reviewed_after_the_request_before(scenario, capsys):
-    """BobHu gives his review while the request for alice is being made —
+    """BobHu gives their review while the request for alice is being made —
     asked for it by hand before. Who has submitted a review is read again
-    before the next request, and he is not asked for the review he just gave."""
+    before the next request, and they are not asked for the review they just gave."""
     _after_the_first_request(
         scenario, lambda: scenario.reviews.append({"user": {"login": "BobHu"}, "state": "APPROVED"}))
     assert action.main() == 0
@@ -4201,10 +4201,10 @@ def test_action_says_what_is_wrong_with_the_pull_request_number(fake_gh, monkeyp
 def test_action_does_not_send_a_request_again_when_the_places_are_taken_by_then(scenario, monkeypatch, capsys):
     """top-n 2. An earlier run asked yan and could not confirm it, and at the
     start of this run yan is on neither list: nothing is held for them. alice
-    is asked; the answer to the first try for bobhu is lost, and he is not on
+    is asked; the answer to the first try for bobhu is lost, and they are not on
     the list. In the wait, yan's request shows on the pull request: alice and
     yan take the two places, and bobhu's try may have landed. It is not sent
-    again — one more would be past top-n — and his place is held, unconfirmed."""
+    again — one more would be past top-n — and their place is held, unconfirmed."""
     monkeypatch.setenv("TOP_N", "2")
     scenario.comments = [_old(unconfirmed=["yan"])]
     monkeypatch.setattr(action.time, "sleep", lambda seconds: scenario.pull["requested_reviewers"].append("yan"))
@@ -4250,9 +4250,9 @@ def _after_the_answer(scenario, nth: int, change) -> None:
 
 @pytest.mark.parametrize("who, after, seen_at, asked", [
     # 1 at the start, 2 after the files, 3 before bobhu's request, 4 and 5
-    # before his tries again, 6 before carol's.
+    # before their tries again, 6 before carol's.
     pytest.param("bobhu", 1, 6, ["alice", "bobhu", "bobhu", "bobhu", "carol"], id="before-the-next-request"),
-    # … 4 before carol's request, 5 and 6 before her tries again, 7 before
+    # … 4 before carol's request, 5 and 6 before their tries again, 7 before
     # the comment.
     pytest.param("carol", 2, 7, ["alice", "bobhu", "carol", "carol", "carol"], id="before-the-comment"),
 ])
@@ -4310,7 +4310,7 @@ def test_action_keeps_the_record_when_it_stops_after_a_request(scenario, capsys,
     recommendation is posted — it was for the pull request as it was — but a
     comment that says the run stopped and keeps the record is: without it,
     the next run would not know alice was asked by this action, and could ask
-    top-n more. alice is named without an @: she was told of the request."""
+    top-n more. alice is named without an @: they were told of the request."""
     _after_the_first_request(scenario, lambda: scenario.pull.update(changed))
     assert action.main() == code
     assert _asked(scenario) == ["alice"]
@@ -4337,7 +4337,7 @@ def test_action_counts_the_place_a_stopped_run_took(scenario, monkeypatch):
 
 
 def test_action_posts_nothing_for_a_stopped_run_whose_requests_were_all_refused(scenario):
-    """alice is refused (422): she holds no place. The pull request is closed
+    """alice is refused (422): they hold no place. The pull request is closed
     before bobhu's request; nothing of this run is to be kept, and the comment
     of an earlier run is left as it is."""
     scenario.comments = [_old("zed")]
@@ -4426,7 +4426,7 @@ def test_action_reads_the_pull_request_before_it_posts_a_new_comment_in_place_of
 
 def test_action_fails_on_a_page_of_reviews_that_is_not_a_list(scenario, capsys):
     """A page of the reviews comes back as an object. Read as no review, it
-    would let bobhu be asked though he had reviewed — a review takes him off
+    would let bobhu be asked though they had reviewed — a review takes them off
     the list. The run fails before the second request."""
     real = scenario.route
 
@@ -4537,10 +4537,10 @@ def test_action_reads_the_pull_request_before_it_edits_the_next_comment_in_place
 
 def test_action_keeps_the_place_of_one_who_reviewed_when_it_stops_after_their_request(scenario, monkeypatch):
     """The answer to the request for alice is lost and it did not land; in the
-    wait she submits a review, and is not asked again — whether the request
-    reached her is not known. The pull request is closed before bobhu's
-    request. The comment that says the run stopped says so of her, and the
-    record holds her place, unconfirmed."""
+    wait they submit a review, and are not asked again — whether the request
+    reached them is not known. The pull request is closed before bobhu's
+    request. The comment that says the run stopped says so of them, and the
+    record holds their place, unconfirmed."""
     scenario.fail_queue.append(("requested_reviewers", 502, 1))
     monkeypatch.setattr(action.time, "sleep", lambda seconds: scenario.reviews.append(
         {"user": {"login": "alice"}, "state": "COMMENTED"}))
@@ -4562,7 +4562,7 @@ def test_action_names_whom_it_asked_when_the_comment_of_a_stopped_run_cannot_be_
         scenario, monkeypatch, capsys, failure, code, said):
     """The pull request is closed after alice was asked, and the comment that
     keeps the record cannot be posted: refused, or never answered three times.
-    The run fails, and the log names her and says what became of the record."""
+    The run fails, and the log names them and says what became of the record."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
 
     def closed_and_the_comment_fails():
@@ -4581,9 +4581,9 @@ def test_action_names_whom_it_asked_when_the_comment_of_a_stopped_run_cannot_be_
 
 def test_action_does_not_wait_on_the_earlier_request_of_one_it_asks_again(scenario, capsys):
     """An earlier run asked carol and could not confirm it, and nothing of the
-    request is to be seen: she is asked again, last. What became of that
+    request is to be seen: they are asked again, last. What became of that
     request is this run's to say, not the earlier one's: the reviews are not
-    read once more before the comment for her, and nothing is said of the
+    read once more before the comment for them, and nothing is said of the
     earlier request being seen at last."""
     scenario.comments = [_old(unconfirmed=["carol"])]
     assert action.main() == 0
