@@ -107,12 +107,12 @@ def test_submitted_reviewers_counts_a_review_once_given_however_it_ended(monkeyp
     """A dismissed review counts: the reviewer has seen the pull request and
     was told of it, and asking them is asking twice. One still being written
     does not: nothing was said yet. A review of an account that is gone is
-    nobody's. Logins come back lowercase, as they are compared everywhere. The
-    list is read page by page, as it is listed — no field arguments, which
-    would keep gh from making a GET of it."""
-    rows = [{"login": "Alice", "state": "APPROVED"}, {"login": "BobHu", "state": "DISMISSED"},
-            {"login": "carol", "state": "PENDING"}, {"login": None, "state": "COMMENTED"},
-            {"state": "CHANGES_REQUESTED"}]
+    nobody's: its user is null. Logins come back lowercase, as they are
+    compared everywhere. The list is read page by page, as it is listed — no
+    field arguments, which would keep gh from making a GET of it."""
+    rows = [_review("APPROVED", {"login": "Alice"}), _review("DISMISSED", {"login": "BobHu"}),
+            _review("PENDING", {"login": "carol"}), _review("COMMENTED", None),
+            _review("CHANGES_REQUESTED", {"login": ""})]
     asked = []
 
     def api(args):
@@ -122,22 +122,31 @@ def test_submitted_reviewers_counts_a_review_once_given_however_it_ended(monkeyp
     monkeypatch.setattr(reviewlog, "gh_json_values", api)
     assert reviewlog.submitted_reviewers("o", "n", 7) == {"alice", "bobhu"}
     assert asked == [["api", "--paginate", "repos/o/n/pulls/7/reviews",
-                      "--jq", 'if type != "array" then error("not a list of reviews") '
-                              'else .[] | {login: .user.login, state} end']]
+                      "--jq", 'if type != "array" then error("not a list of reviews") else .[] | '
+                              '{state, has_user: has("user"), user: (.user | if type == "object" then {login} '
+                              'else . end)} end']]
+
+
+def _review(state, user, has_user=True) -> dict:
+    """A review as the reading of the reviews projects it."""
+    return {"state": state, "has_user": has_user, "user": user}
 
 
 @pytest.mark.parametrize("row", [
-    {"login": "alice"},                                   # no state
-    {"login": "alice", "state": None},
-    {"login": "alice", "state": "SOMETHING_ELSE"},        # a state the API does not document
-    {"login": 7, "state": "APPROVED"},
+    {"has_user": True, "user": {"login": "alice"}},       # no state
+    _review(None, {"login": "alice"}),
+    _review("SOMETHING_ELSE", {"login": "alice"}),        # a state the API does not document
+    _review("APPROVED", {"login": 7}),
+    _review("APPROVED", None, has_user=False),            # no user at all
+    _review("APPROVED", {"login": None}),                 # a user without a login
+    _review("APPROVED", "alice"),                         # a user that is not an object
     "alice",
 ])
 def test_submitted_reviewers_fails_on_a_review_in_another_shape(monkeypatch, row):
     """Passed over, a review in another shape would be one not given, and its
     reviewer — off the list of requested reviewers for having given it — would
     be asked again."""
-    monkeypatch.setattr(reviewlog, "gh_json_values", lambda args: [{"login": "bob", "state": "APPROVED"}, row])
+    monkeypatch.setattr(reviewlog, "gh_json_values", lambda args: [_review("APPROVED", {"login": "bob"}), row])
     with pytest.raises(reviewlog.GhError, match="not as the API lists one"):
         reviewlog.submitted_reviewers("o", "n", 7)
 

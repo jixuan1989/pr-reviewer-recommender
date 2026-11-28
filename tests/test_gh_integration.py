@@ -4261,8 +4261,9 @@ def test_action_takes_a_request_it_could_not_confirm_as_made_once_the_list_shows
     """No answer to any of the three tries for one of them, who is on neither
     list after them: not known to have landed. A later reading of the pull
     request — before the next request, or only the one before the comment —
-    has them on its list: it landed, and the comment says so, in the order
-    they were asked; nobody is told to add them by hand."""
+    has them on its list: it landed, and the comment says so, among the
+    requests made, after those confirmed at once; nobody is told to add them
+    by hand."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
     _after_the_answer(scenario, after, lambda: scenario.fail_queue.append(("requested_reviewers", 502, 3)))
     readings = itertools.count(1)
@@ -4674,3 +4675,173 @@ def test_action_writes_the_record_over_its_own_recommendation_when_it_shows(scen
     assert len(scenario.calls("PATCH")) == 1 and len(listings) == 4                 # written over, once listed again
     assert [c["body"] for c in scenario.comments] == [_stopped("was closed", "`alice`, `BobHu` and `carol`", *ORDER)]
     assert "note: the comment of this run may be up all the same" in capsys.readouterr().err
+
+
+# ---------- the twelfth round: a review read before a try again, the record of a run that stops ----------
+
+def test_action_does_not_send_a_request_again_to_one_whose_review_the_reading_before_it_finds(
+        scenario, monkeypatch, capsys):
+    """An earlier run asked yan and could not confirm it, and nothing of it is
+    to be seen: so the reviews are read before each reading of the pull
+    request, the one before a try again included. The answer to the first try
+    for bobhu is lost, and it did not land; after the wait bobhu is on neither
+    list, and submits a review in the moment before the reading ahead of the
+    try again. That reading has the review: the request is not sent again —
+    bobhu would be told once more of a pull request they have just reviewed —
+    and bobhu's place is held, as of one whose request is not known to have
+    reached them before they reviewed."""
+    scenario.comments = [_old(unconfirmed=["yan"])]
+    waited = []
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: waited.append("the wait"))
+
+    def on_reviews():
+        if waited:
+            waited.append("a listing of the reviews")
+            if len(waited) == 3:        # the second since the wait: the one before the try again
+                scenario.reviews.append({"user": {"login": "BobHu"}, "state": "COMMENTED"})
+
+    scenario.on_reviews = on_reviews
+    _after_the_first_request(scenario, lambda: scenario.fail_queue.append(("requested_reviewers", 502, 1)))
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu", "carol"]          # bobhu's one try, and no other
+    body = scenario.comments[0]["body"]
+    assert "Reviews requested from @alice and @carol. Already reviewed: @BobHu." in body
+    assert body.endswith("\n" + record("alice", "carol", unconfirmed=["bobhu"]))
+    assert ("note: the answer to the review request for @bobhu did not confirm it; they are not on the list of "
+            "requested reviewers, but have submitted a review since: it is not sent again") in capsys.readouterr().out
+
+
+def _yan_reviews_and_it_is_closed(scenario) -> None:
+    scenario.reviews.append({"user": {"login": "yan"}, "state": "APPROVED"})
+    scenario.pull.update(state="closed")
+
+
+def _yan_is_listed_and_it_is_closed(scenario) -> None:
+    scenario.pull["requested_reviewers"].append("yan")
+    scenario.pull.update(state="closed")
+
+
+@pytest.mark.parametrize("when", ["a-review-before-the-next-request", "on-the-list-before-the-next-request",
+                                  "a-review-before-a-try-again", "a-review-before-the-comment"])
+def test_action_keeps_on_the_record_of_a_stopped_run_an_earlier_request_seen_by_then(scenario, monkeypatch, when):
+    """An earlier run asked yan and could not confirm it; at the start of this
+    run nothing of it is to be seen, and nothing is held for yan. Then yan's
+    request shows — a review by yan, or yan on the list — by the reading that
+    finds the pull request closed: the one before the next request, the one
+    before a try again after a lost answer, or the one before the comment. The
+    comment of the stopped run keeps yan's place: written over the earlier
+    comment without it, the place would be given away on the next run, and one
+    more asked than top-n."""
+    scenario.comments = [_old(unconfirmed=["yan"])]
+    if when == "a-review-before-the-next-request":
+        _after_the_first_request(scenario, lambda: _yan_reviews_and_it_is_closed(scenario))
+        asked, expected = ["alice"], _stopped("was closed", "`alice`", "alice", "yan")
+    elif when == "on-the-list-before-the-next-request":
+        _after_the_first_request(scenario, lambda: _yan_is_listed_and_it_is_closed(scenario))
+        asked, expected = ["alice"], _stopped("was closed", "`alice`", "alice", "yan")
+    elif when == "a-review-before-a-try-again":
+        monkeypatch.setattr(action.time, "sleep", lambda seconds: _yan_reviews_and_it_is_closed(scenario))
+        _after_the_first_request(scenario, lambda: scenario.fail_queue.append(("requested_reviewers", 502, 1)))
+        asked = ["alice", "bobhu"]
+        expected = "\n".join([
+            MARKER, "", "No recommendation is made on this run: the pull request was closed while the run was at work "
+            "on it. Reviews were requested on it from `alice`. It is not known whether the review request for "
+            "`BobHu` reached GitHub (injected 502 (HTTP 502)).", "", record("alice", "yan", unconfirmed=["bobhu"])])
+    else:
+        _after_the_answer(scenario, 3, lambda: _yan_reviews_and_it_is_closed(scenario))
+        asked = ORDER
+        expected = _stopped("was closed", "`alice`, `BobHu` and `carol`", "alice", "bobhu", "carol", "yan")
+    assert action.main() == 0
+    assert _asked(scenario) == asked
+    assert [c["body"] for c in scenario.comments] == [expected]
+
+
+def test_action_names_whom_it_asked_when_the_comments_cannot_be_listed_for_the_comment_of_a_stopped_run(
+        scenario, capsys):
+    """The pull request is closed after alice was asked, and the comments are
+    not to be listed again before the comment that keeps the record is
+    written: refused. Nothing is written, the run fails, and the log names
+    alice: the record is not up."""
+    def closed_and_the_listing_refused():
+        scenario.pull.update(state="closed")
+        scenario.query_status = lambda query: 403 if "comments(first" in query else None
+
+    _after_the_first_request(scenario, closed_and_the_listing_refused)
+    assert action.main() == 1
+    assert _asked(scenario) == ["alice"] and scenario.comments == []
+    assert NO_RECORD in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("named_twice", ["asked", "unconfirmed"])
+def test_action_counts_once_a_login_a_record_names_twice(scenario, monkeypatch, named_twice):
+    """The record of the earlier comment names one login twice — edited by
+    hand, say: alice as asked, or yan as asked without its being known to
+    have landed, yan's request to be seen on the pull request now. One person
+    takes one place: with top-n 2, one more is asked."""
+    monkeypatch.setenv("TOP_N", "2")
+    if named_twice == "asked":
+        scenario.comments = [_old("alice", "alice")]
+        asked, kept = ["bobhu"], record("alice", "bobhu")
+    else:
+        scenario.comments = [_old(unconfirmed=["yan", "yan"])]
+        scenario.pull["requested_reviewers"] = ["yan"]
+        asked, kept = ["alice"], record("yan", "alice")
+    assert action.main() == 0
+    assert _asked(scenario) == asked
+    assert scenario.comments[0]["body"].endswith("\n" + kept)
+
+
+@pytest.mark.parametrize("shows, said", [
+    pytest.param(lambda scenario: scenario.pull["requested_reviewers"].append("alice"), "Already requested: @alice.",
+                 id="on-the-list"),
+    pytest.param(lambda scenario: scenario.reviews.append({"user": {"login": "alice"}, "state": "COMMENTED"}),
+                 "Already reviewed: @alice.", id="a-review"),
+])
+def test_action_holds_the_place_of_an_earlier_request_that_shows_after_a_refusal(
+        scenario, monkeypatch, capsys, shows, said):
+    """top-n 2. An earlier run asked alice and could not confirm it, and at the
+    start of this run nothing of it is to be seen. alice is asked again, and
+    the request is refused (422): that settles this request, not the earlier
+    one. The earlier one shows before the next request — alice on the list,
+    or a review by alice — and holds its place: bobhu is asked, and carol is
+    not — passed over as settled, the earlier request would leave carol a
+    place, and three people would be told with top-n 2. The comment says what
+    is to be seen of alice, not that they are to be added by hand; the
+    refusal is in the log."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.comments = [_old(unconfirmed=["alice"])]
+    scenario.reject_reviewers["alice"] = 422
+    _after_the_first_request(scenario, lambda: shows(scenario))
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu"]
+    body = scenario.comments[0]["body"]
+    assert f"Reviews requested from @BobHu. {said}" in body and "Could not request" not in body
+    assert body.endswith("\n" + record("alice", "bobhu"))
+    out = capsys.readouterr().out
+    assert ("note: the review request an earlier run could not confirm for @alice is to be seen on the pull request "
+            "now: their place is held") in out
+    assert "note: the review request for @alice was refused on this run (" in out and "(HTTP 422))" in out
+
+
+@pytest.mark.parametrize("review", [
+    pytest.param({"state": "APPROVED"}, id="no-user"),
+    pytest.param({"user": {}, "state": "APPROVED"}, id="a-user-without-a-login"),
+    pytest.param({"user": "alice", "state": "APPROVED"}, id="a-user-that-is-no-object"),
+])
+def test_action_fails_on_a_review_whose_user_is_not_as_the_api_gives_it(scenario, capsys, review):
+    """A review comes back without its user, or with one in another shape.
+    Read as nobody's, it would leave its reviewer — off the list of requested
+    reviewers for having given it — to be asked again. The run fails before
+    anything is requested or written."""
+    scenario.reviews = [review]
+    assert action.main() == 1
+    assert _asked(scenario) == [] and scenario.comments == []
+    assert "not as the API lists one" in capsys.readouterr().err
+
+
+def test_action_takes_the_review_of_an_account_that_is_gone_as_nobody_s(scenario):
+    """A review whose user is null — the account is gone — names nobody, and
+    the run goes on as before."""
+    scenario.reviews = [{"user": None, "state": "APPROVED"}]
+    assert action.main() == 0
+    assert _asked(scenario) == ORDER

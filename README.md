@@ -872,8 +872,9 @@ What this form does not cover:
   candidate nor a rival, and the other is written to. The PR that started the
   run is owed nothing, being closed. The other is open at the run's commit,
   which a run of its own comes for as well — for its opening, or for the push
-  of that commit — and the two recommend for the same files: one comment,
-  edited in place, and nobody asked twice. Not always the same people: the
+  of that commit — and the two recommend for the same files, the PR's base
+  branch being neither changed nor rewritten in between: one comment, edited
+  in place, and nobody asked twice. Not always the same people: the
   other's own run may have ended without writing, on a listing it could not
   settle, and two runs read the rest of what a recommendation is made of — the
   reviews waiting elsewhere, the merged PRs — at different moments. The rule
@@ -980,11 +981,13 @@ event ("Inputs").
   sent again. A comment that GitHub carried out and shows later than that is
   posted again, and once more should the second show as late: up to three
   comments of this action are on the PR then, until a later run that writes
-  edits the newest and takes the older ones out. The PR is not read again in
-  that wait: closed, or at another head, by then, the comment goes up all the
-  same. The comment asks for no review itself — the requests were sent before
-  it, and are not sent again — and a run that comes for the PR finds it and
-  edits it.
+  edits the newest and takes the older ones out. A comment found after the
+  wait went up at the try before it, written on the reading of the PR made
+  before that try: what changes after a comment is up is for the next run, as
+  for any comment — a push starts one; a change of the base branch none, and
+  the job is to be run again by hand. The comment asks for no review itself —
+  the requests were sent before it, and are not sent again — and a run that
+  comes for the PR finds it and edits it.
   For an edit, landed is that the comment is listed again with the text of
   this run in it. An edit none of whose three tries was confirmed, nor found
   after any of them, fails the job: no other comment is edited and no second
@@ -999,7 +1002,13 @@ event ("Inputs").
   PR is read again: closed, a draft, at another head or on another branch by
   then, the recommendation is not written; where a request of the run holds a
   place, the comment that says the run stopped is, and the log says whether
-  the try before may have landed all the same. Not to be read then, the PR
+  the try before may have landed all the same. Should the recommendation of
+  the run show only after the comments were listed for that comment, both are
+  up — as for a comment that shows late, above — until a later run that writes
+  edits the newest and takes the other out; both end with the record. Where no
+  request of the run holds a place, nothing more is written: a recommendation
+  of the run that went up all the same stays until the next run, with the
+  record as it was before. Not to be read then, the PR
   is not written to again, and the job fails. A review request is not repeated
   blind either, on the same lines (the item that begins "A review request is
   not repeated blind").
@@ -1028,7 +1037,8 @@ event ("Inputs").
   request is sent again: GitHub takes a reviewer off the list as soon as they
   submit one, so one who reviewed in the meantime is off it though the request
   reached them, and asked again they would be told once more of a PR they have
-  reviewed. One who has submitted a review is taken for reviewed, and not asked
+  reviewed. One who has submitted a review — by those reviews, or by the ones
+  read with the PR right before the try — is taken for reviewed, and not asked
   again. It is not said whether the request reached them: they are off the list
   for having reviewed, not for not having been asked. So, asked on this run,
   they hold a place like a request not known to have landed, and are set apart
@@ -1056,7 +1066,11 @@ event ("Inputs").
   the reminder. A request that shows on the list at none of the next run's
   readings of the PR is not caught, and that run may ask for one reviewer
   more; one that shows at any of them — the first, one between its requests,
-  or the one before its comment — holds its place from then on.
+  one before a request sent again, the one before its comment, or the one
+  that finds the PR changed — holds its place from then on. A request this run
+  sends the same reviewer and GitHub refuses settles that request only: the
+  earlier one may show yet, and the comment then says what is to be seen of
+  them, not to add them by hand.
   Should either list not be readable at such a moment, the job fails before
   the comment is posted: the comment would have to call the request made or
   not made without knowing which it was. A run that fails this way has posted
@@ -1104,15 +1118,21 @@ event ("Inputs").
   that says the run stopped, names those asked for on it — without an @: the
   request told them — and those whose request it could not confirm, and ends
   with the record: without it, the next run would not count their places, and
-  could ask `top-n` more. Where no request of the run holds a place (each was
+  could ask `top-n` more. That record has what the readings showed up to the
+  stop, the one that found the change included: an earlier run's request seen
+  by then — its reviewer on the PR's list, or among those who have reviewed —
+  keeps its place. Where no request of the run holds a place (each was
   refused), nothing is posted. A push starts a run of its own, which
-  recommends for the new head, and edits that comment in place. That run
-  starts with the push and may write first: so the comments are listed again
-  before that comment is written, and one of this action's that another run
-  wrote since this run listed them is not written over — the log names those
-  asked instead. Should the run of the new head list the comments before that
-  comment is up and write after it, the places of the run that stopped are on
-  no record, as for a run that failed before its comment. A change of
+  recommends for the new head, and edits that comment in place. With the
+  `concurrency` block of the examples, that run waits for this one to end.
+  Without it, it may write first: so the comments are listed again before
+  that comment is written, and one of this action's that another run wrote
+  since this run listed them is not written over — the log names those asked
+  instead. That is looked at once, before the first try: a try sent again
+  after a wait can still write over the other run's comment, and a run of the
+  new head that lists the comments before that comment is up and writes after
+  it leaves the places of the run that stopped on no record, as for a run that
+  failed before its comment. A change of
   the base branch starts none: the job is to be run again by
   hand. The tip of the base branch is not compared at these readings: on a
   busy branch it moves every few minutes, and stopped for every move a run
@@ -1546,8 +1566,12 @@ Not run on GitHub so far:
   a request of an earlier run is not seen; the PR read again before the
   comment is sent again or written in place of one gone; the failure on a
   page of reviews or a list of requested reviewers in another shape than the
-  API's; and two branches told apart by a blank git allows at the end of a
-  name (U+00A0, say).
+  API's; two branches told apart by a blank git allows at the end of a name
+  (U+00A0, say); a review found by the reading before a request was to be sent
+  again; the record of a run that stopped as the readings up to the stop show
+  it; an earlier run's request held after this run's request for the same
+  reviewer was refused; the failure on a review whose user is missing or in
+  another shape; and a login a record names twice counted once.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by

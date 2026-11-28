@@ -912,12 +912,16 @@ class _Changed(_NotAgain):
     """The pull request is no longer as it was read for the run, at a moment
     at which something was about to be written on the strength of that
     reading (`_unchanged`). `code` is what the run ends with, `what` what
-    became of the pull request, in a few words."""
+    became of the pull request, in a few words, and `listed` who is on its
+    list of requested reviewers by the reading that found it changed: what
+    became of the requests is to be seen there all the same, for the record
+    of a run that stops (`_request_reviewers`)."""
 
-    def __init__(self, why: str, code: int, what: str) -> None:
+    def __init__(self, why: str, code: int, what: str, listed: set[str]) -> None:
         super().__init__(why)
         self.code = code
         self.what = what
+        self.listed = listed
 
 
 def _unchanged(owner: str, name: str, pr_number: int, reading: dict,
@@ -946,18 +950,19 @@ def _unchanged(owner: str, name: str, pr_number: int, reading: dict,
     now = _pr_info(owner, name, pr_number, known_base=reading["baseRef"])
     if now["state"] != "open":
         raise _Changed(f"PR #{pr_number}: not open any more (GitHub says {now['state']}) {while_doing}: "
-                       "nothing more on this run", 0, f"was {now['state']}")
+                       "nothing more on this run", 0, f"was {now['state']}", now["reviewers"])
     if now["draft"]:
         raise _Changed(f"PR #{pr_number}: a draft again {while_doing}: nothing more on this run", 0,
-                       "was made a draft again")
+                       "was made a draft again", now["reviewers"])
     if now["head"] != reading["head"]:
         raise _Changed(f"error: PR #{pr_number} got a new head {while_doing} "
                        f"({reading['head'][:12]} -> {now['head'][:12]}): {after}. "
-                       "The run of that head recommends; where none comes, re-run this job", 1, "got a new head")
+                       "The run of that head recommends; where none comes, re-run this job", 1, "got a new head",
+                       now["reviewers"])
     if now["baseRef"] != reading["baseRef"]:
         raise _Changed(f"error: PR #{pr_number} was made to target {now['baseRef']!r} instead of "
                        f"{reading['baseRef']!r} {while_doing}: {after}. No run comes for that: re-run this job",
-                       1, "was made to target another branch")
+                       1, "was made to target another branch", now["reviewers"])
     return now["reviewers"]
 
 
@@ -1036,7 +1041,10 @@ def _request_reviewers(
     recommendation is not posted, and `_run` posts the record in its place
     (`_post_stopped`). Where an earlier request is still not seen then, who has
     submitted a review is read first: a review takes the reviewer off the
-    list. A dry run sends none, and reads nothing more.
+    list. The record of a run that stops has what the readings showed up to
+    the stop — the reviews read before the reading that found the change, and
+    the list as that reading has it: an earlier run's request seen there
+    holds its place. A dry run sends none, and reads nothing more.
     """
     on_list = set(listed)
     out = Requests(enabled=enabled, dry_run=dry_run, budget=budget, record=list(asked_before), held=held)
@@ -1055,13 +1063,22 @@ def _request_reviewers(
         """Of `waiting`, those a later reading shows on the list or among the
         reviewers: the request landed after all — it may have been slow to
         show — and the place is theirs, before another is counted against
-        `budget`. One asked on this run is on the list for that."""
+        `budget`. None of `waiting` is on the record before: one asked on
+        this run is taken out of it first (what became of that request is
+        this run's to say) and put back only where GitHub refused it, which
+        holds no place; and a record names each login once (`_logins`)."""
         for login in [login for login in waiting if login in on_list or login in reviewed]:
             waiting.remove(login)
-            if login not in out.record:
-                out.record.append(login)
-                print(f"note: the review request an earlier run could not confirm for @{login} is to be seen on the "
-                      "pull request now: their place is held")
+            out.record.append(login)
+            print(f"note: the review request an earlier run could not confirm for @{login} is to be seen on the "
+                  "pull request now: their place is held")
+            for refusal in [f for f in out.failed if f[0] == login]:
+                # Refused on this run, which settled this run's request only:
+                # the comment says what is to be seen now, and asks for nobody
+                # to be added by hand who is there.
+                out.failed.remove(refusal)
+                (out.reviewed if login in reviewed else out.already).append(login)
+                print(f"note: the review request for @{login} was refused on this run ({refusal[1]})")
 
     def confirmed_since():
         """Of the requests this run could not confirm, those a later reading
@@ -1076,18 +1093,35 @@ def _request_reviewers(
         seen_since()
         confirmed_since()
 
+    def stop(changed: _Changed) -> None:
+        """The run stops: the pull request changed. What the readings showed
+        up to then is reconciled first — the reviews read before the reading
+        that found the change, and the list as it has it — for the record the
+        comment of a stopped run keeps (`_post_stopped`): left out of it, an
+        earlier run's request seen by then would have its place given away on
+        the next run."""
+        on_list.update(changed.listed)
+        reconcile()
+        out.stopped = (changed.why, changed.code, changed.what)
+
     def before_again(login: str):
         """The last reading before the request for `login` is sent again
-        (`_ask`): "listed" where they are on the list by then, `_NotAgain`
-        where the requests seen since take the places up to `budget`. While a
-        request of an earlier run is not seen, who has submitted a review is
-        read first: a review takes the reviewer off the list."""
+        (`_ask`): "listed" where they are on the list by then, "reviewed"
+        where the reviews read then have theirs, `_NotAgain` where the
+        requests seen since take the places up to `budget`. While a request of
+        an earlier run is not seen, who has submitted a review is read first:
+        a review takes the reviewer off the list."""
         if waiting:
             reviewed.update(submitted_reviewers(owner, name, pr_number))
         now = _unchanged(owner, name, pr_number, reading)
         on_list.update(now)
         if login in now:
             return "listed"
+        if login in reviewed:
+            # Read just now, for the requests of an earlier run: they reviewed
+            # in the wait, which took them off the list had the request landed.
+            # Not asked again, and their place held, as by `find` (`_ask`).
+            return "reviewed"
         reconcile()
         if len(out.record) >= budget:
             raise _NotAgain(f"note: the review request for @{login} was not sent again after an answer that did not "
@@ -1109,7 +1143,7 @@ def _request_reviewers(
                 reviewed |= submitted_reviewers(owner, name, pr_number)
                 on_list |= _unchanged(owner, name, pr_number, reading)
             except _Changed as changed:
-                out.stopped = (changed.why, changed.code, changed.what)
+                stop(changed)
                 break
             except GhError:
                 # Not known whether the pull request is still as it was read
@@ -1130,8 +1164,12 @@ def _request_reviewers(
             out.requested.append(login)
             out.record.append(login)
         else:
-            if login in waiting:
-                waiting.remove(login)   # asked on this run: what became of it is this run's to say
+            # Asked on this run: what became of an earlier run's request for
+            # them is this run's to say — but for a refusal, which settles this
+            # request only (below).
+            was_waiting = login in waiting
+            if was_waiting:
+                waiting.remove(login)
             try:
                 how = _ask(owner, name, pr_number, login, before_again=lambda login=login: before_again(login))
             except _Unsure as e:
@@ -1148,7 +1186,7 @@ def _request_reviewers(
                 if changed.unsure is not None:
                     out.unconfirmed.append((login, _reason(changed.unsure)))
                     out.record.append(login)
-                out.stopped = (changed.why, changed.code, changed.what)
+                stop(changed)
                 break
             except _NotAgain as held:
                 print(held.why)
@@ -1163,6 +1201,10 @@ def _request_reviewers(
                     out.record.append(login)
                 else:
                     out.failed.append((login, _reason(e)))
+                    if was_waiting:
+                        # The earlier run's request is not settled by this
+                        # refusal: it may show yet, and holds its place then.
+                        waiting.append(login)
                 asked = True
                 continue
             asked = True
@@ -1191,7 +1233,7 @@ def _request_reviewers(
                 reviewed |= submitted_reviewers(owner, name, pr_number)
             on_list |= _unchanged(owner, name, pr_number, reading, "before its comment was posted")
         except _Changed as changed:
-            out.stopped = (changed.why, changed.code, changed.what)
+            stop(changed)
         except GhError:
             # Not known whether the pull request is still as it was read for
             # the run: no comment is posted. No request is in the air, the
@@ -1470,9 +1512,11 @@ def _recorded(body: str) -> Record | None:
 
 
 def _logins(listed: str) -> tuple[str, ...]:
-    """The logins in one part of the record, lowercase."""
+    """The logins in one part of the record, lowercase, each once: a record
+    that names one twice — edited by hand, say — is not to count two places
+    for one person."""
     listed = listed.strip()
-    return tuple(listed.lower().split(",")) if listed else ()
+    return tuple(dict.fromkeys(listed.lower().split(","))) if listed else ()
 
 
 def _record_line(requested, unconfirmed=()) -> str:

@@ -369,24 +369,29 @@ KNOWN_STATES = (*SUBMITTED, "PENDING")
 def submitted_reviewers(owner: str, name: str, pr_number: int | str) -> set[str]:
     """Lowercase logins of everyone who has submitted a review on the pull
     request, in any state. A review still being written (PENDING) is not one.
-    A review of an account that is gone names nobody.
+    A review of an account that is gone names nobody: its user is null.
 
     GitHub takes a reviewer off the list of requested reviewers as soon as they
     submit: going by that list alone, the next push would request them again.
     """
     args = [
         "api", "--paginate", f"repos/{owner}/{name}/pulls/{pr_number}/reviews",
-        "--jq", 'if type != "array" then error("not a list of reviews") else .[] | {login: .user.login, state} end',
+        "--jq", 'if type != "array" then error("not a list of reviews") else .[] | '
+                '{state, has_user: has("user"), user: (.user | if type == "object" then {login} else . end)} end',
     ]
     rows = gh_json_values(args)
     out = set()
     for row in rows:
         # Read past, a review in another shape would be one not given, and
         # its reviewer, off the list of requested reviewers for having given
-        # it, would be asked again.
-        login = row.get("login") if isinstance(row, dict) else None
-        if not isinstance(row, dict) or row.get("state") not in KNOWN_STATES or not isinstance(login, (str, type(None))):
+        # it, would be asked again. The API's shape: a state it documents, and
+        # a user that is there — null, for an account that is gone, or one
+        # with a login.
+        user = row.get("user") if isinstance(row, dict) else None
+        if (not isinstance(row, dict) or row.get("state") not in KNOWN_STATES or row.get("has_user") is not True
+                or not (user is None or (isinstance(user, dict) and isinstance(user.get("login"), str)))):
             raise GhError(args, f"a review of pull request {pr_number} came back as {row!r}, not as the API lists one")
+        login = user["login"] if user else None
         if login and login.strip() and row["state"] in SUBMITTED:
             out.add(login.strip().lower())
     return out
