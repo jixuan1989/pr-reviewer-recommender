@@ -219,7 +219,14 @@ def fetch_merged_prs(
     max_pages: int = 20,
 ) -> list[dict]:
     """Most recently updated merged PRs (newest first): number, createdAt,
-    updatedAt, author, the complete file list (`files.nodes[].path`) and reviews.
+    updatedAt, author, the files (`files.nodes[].path`) and reviews.
+
+    The files are as many as GitHub lists: GraphQL's first hundred, and where
+    it counts more, the REST list, paged through — the longer of the two. A
+    list may still be short of the count: REST lists 3000 at most, and a list
+    that came back short for another reason is not told from that. It is used
+    as it is: a merged pull request with files missing adds review history to
+    fewer modules than it touched.
 
     `updated_before`: only PRs last updated before that moment are returned,
     so that a backtest run later sees the PRs as they stood then — save for
@@ -247,7 +254,9 @@ def fetch_merged_prs(
     for pr in out:
         seen = len(pr["files"]["nodes"])
         if pr.get("changedFiles", seen) > seen:  # GraphQL caps `files` at 100
-            pr["files"]["nodes"] = [{"path": p} for p in pr_files(owner, name, pr["number"])]
+            listed = pr_files(owner, name, pr["number"])
+            if len(listed) > seen:               # shorter, it is no better than the hundred
+                pr["files"]["nodes"] = [{"path": p} for p in listed]
     return out
 
 

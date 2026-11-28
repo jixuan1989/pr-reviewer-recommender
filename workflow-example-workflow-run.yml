@@ -81,17 +81,35 @@ jobs:
           esac
           [ "$d" -le "$days" ]
           }
+          # A branch name as git allows one (git check-ref-format): no blank, no
+          # control character, none of ~ ^ : ? * [ \, no "..", no "@{", no part
+          # that starts with a dot or ends in ".lock", no slash at either end
+          # nor two in a row, not "@", and not ending in a dot. A name that is
+          # not one is no branch the run was on, nor one to tell from it: told
+          # from the run's by the letter, a name with a blank at its end would
+          # leave the pull request out as one of another branch.
+          ref_ok() {
+          case $1 in
+          ''|*[[:space:][:cntrl:]]*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;
+          esac
+          }
+          owner_re='^[A-Za-z0-9-]+$'       # what an account's login is made of
+          name_re='^[A-Za-z0-9._-]+$'      # what the name of a repository is made of
           # Each field comes as the API gives it or not at all: a string as it
           # is, a missing one as empty, anything else makes jq fail. Written
           # out as text instead, a number or an object would pass for a name: a
-          # branch called "null" would be looked for, and found.
+          # branch called "null" would be looked for, and found. A string with
+          # a control character in it makes jq fail as well: a line break
+          # would end the record there, and what follows it would not be read
+          # — nor would the separator, in a field, be told from one.
           run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" \
-            --jq 'def text: if type == "string" then . elif . == null then "" else error("not a string") end;
+            --jq 'def text: if type == "string" then (if any(explode[]; . < 32 or . == 127) then error("a control character")
+          else . end) elif . == null then "" else error("not a string") end;
           [(.head_sha | text), (.head_branch | text), (.head_repository.full_name | text), (.created_at | text)] | join("\u001f")') \
             || { echo "::error::could not read what run $RUN_ID was"; exit 1; }
           IFS=$sep read -r run_sha branch head_repo created <<< "$run" || true
-          if [[ "$run_sha" != "$HEAD_SHA" || -z "$branch" ]] \
-            || [[ ! "$head_repo" =~ ^[^/]+/[^/]+$ ]] \
+          if [[ "$run_sha" != "$HEAD_SHA" ]] || ! ref_ok "$branch" \
+            || [[ ! "$head_repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] \
             || [[ ! "$created" =~ $time_re ]] || ! in_calendar "$created"; then
           # The repository of the head has to be an owner and a name, and
           # nothing more: the listing below is asked for by that owner.
@@ -134,7 +152,10 @@ jobs:
           # like a later pull request on a branch brought back to the run's
           # commit, with the one that started the run pushed over, as the one
           # itself with the times off; nothing is written either way.
-          # Every line is checked for its shape first, and a pull request met
+          # Every line is checked for its shape first — a branch name as git
+          # allows one, an owner and a repository name of what they are made
+          # of, times in the calendar, a closing time not before the opening —,
+          # and a pull request met
           # twice counts once: the pages of the listing are asked for one after
           # the other, and one opened in the meantime moves them on by one, so
           # that the last of a page is the first of the next. Met twice and said
@@ -153,9 +174,11 @@ jobs:
           [[ "$state" =~ ^(open|closed)$ ]] || shaped=no
           [[ "$merged" =~ ^(yes|no)$ ]] || shaped=no
           [[ "$oid" =~ ^[0-9a-f]{40}$ ]] || shaped=no
-          [ -n "$ref" ] || shaped=no
+          ref_ok "$ref" || shaped=no
           [[ "$opened" =~ $time_re ]] && in_calendar "$opened" || shaped=no
-          if [ -n "$owner" ] && [ -n "$name" ]; then place=named
+          if [ -n "$owner" ] && [ -n "$name" ]; then
+          place=named
+          [[ "$owner" =~ $owner_re && "$name" =~ $name_re ]] || shaped=no
           elif [ -z "$owner" ] && [ -z "$name" ]; then place=none
           else shaped=no; place=none
           fi
@@ -163,9 +186,13 @@ jobs:
           if [ "$merged" != no ] || [ -n "$closed" ]; then shaped=no; fi
           else
           [[ "$closed" =~ $time_re ]] && in_calendar "$closed" || shaped=no
+          # Closed before it was opened, by the times: one of the two is wrong,
+          # and either may be the one that leaves it out.
+          if [ "$shaped" = yes ] && [[ "$(stamp "$closed")" < "$(stamp "$opened")" ]]; then shaped=no; fi
           fi
           if [ "$shaped" = no ]; then
-          echo "::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened"
+          echo "::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened" \
+            "(its branch and the repository of its head are checked too, and not shown)"
           return 1
           fi
           line="$number$sep$state$sep$merged$sep$oid$sep$ref$sep$owner$sep$name$sep$closed$sep$opened"
@@ -226,11 +253,12 @@ jobs:
           # in the repository the run's head is in: open, closed and merged
           # alike, from a fork or from a branch of this repository, and from a
           # branch that is gone since. Nothing else says which pull
-          # requests from a fork are on that branch. A run names the pull
-          # request that started it only for one from a branch of this
-          # repository, not for one from a fork: of the latest 60 runs of pull
-          # request events in each of two repositories (2026-11-27), every one
-          # from a fork, none named its pull request. Not the search for the
+          # requests from a fork are on that branch. Nor does the run say which
+          # one started it: it lists those that are open with its head commit
+          # or its branch, and GitHub's own description of the field says they
+          # are "not necessarily" the one that started it. Of the latest 60
+          # runs of pull request events in each of two repositories
+          # (2026-11-27), every one from a fork, none listed any. Not the search for the
           # head commit: it left a pull request from a fork out now and then —
           # of twelve closed ones looked at on 2026-11-26, one; of twelve in
           # each of two repositories a day later, none — and one left out is
@@ -246,7 +274,8 @@ jobs:
           # same way: read as an empty one, it would end the listing there.
           rows=$(gh api -X GET "repos/$REPO/pulls" -f "head=${head_repo%%/*}:$branch" -f state=all -f per_page=100 \
             --paginate \
-            --jq 'def text: if type == "string" then . elif . == null then "" else error("not a string") end;
+            --jq 'def text: if type == "string" then (if any(explode[]; . < 32 or . == 127) then error("a control character")
+          else . end) elif . == null then "" else error("not a string") end;
           if type != "array" then error("not an array") else .[] end
           | [(.number | if type == "number" and (. == floor) then tostring else error("not a whole number") end),
           (.state | text), ((.merged_at | text) as $merged | if $merged == "" then "no" else "yes" end),

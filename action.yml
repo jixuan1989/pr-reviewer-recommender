@@ -18,9 +18,9 @@ inputs:
       Number of the pull request. Left out, it is taken from the event
       (pull_request_target, pull_request). A workflow_run event has no
       pull_request field, so a workflow_run workflow has to pass the number.
-      On a pull_request event it has to be the event's own: the history the
-      recommendation is read from is that of the base of the pull request of
-      the event, and another number fails the action.
+      On pull_request and pull_request_target events it has to be the event's
+      own: the history the recommendation is read from is that of the base of
+      the pull request of the event, and another number fails the action.
     required: false
     default: ''
   top-n:

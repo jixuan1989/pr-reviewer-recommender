@@ -241,17 +241,35 @@ LOOKUP_SCRIPT = [
     "esac",
     "[ \"$d\" -le \"$days\" ]",
     "}",
+    "# A branch name as git allows one (git check-ref-format): no blank, no",
+    "# control character, none of ~ ^ : ? * [ \\, no \"..\", no \"@{\", no part",
+    "# that starts with a dot or ends in \".lock\", no slash at either end",
+    "# nor two in a row, not \"@\", and not ending in a dot. A name that is",
+    "# not one is no branch the run was on, nor one to tell from it: told",
+    "# from the run's by the letter, a name with a blank at its end would",
+    "# leave the pull request out as one of another branch.",
+    "ref_ok() {",
+    "case $1 in",
+    "''|*[[:space:][:cntrl:]]*|*[~^:?*\\\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;",
+    "esac",
+    "}",
+    "owner_re='^[A-Za-z0-9-]+$'       # what an account's login is made of",
+    "name_re='^[A-Za-z0-9._-]+$'      # what the name of a repository is made of",
     "# Each field comes as the API gives it or not at all: a string as it",
     "# is, a missing one as empty, anything else makes jq fail. Written",
     "# out as text instead, a number or an object would pass for a name: a",
-    "# branch called \"null\" would be looked for, and found.",
+    "# branch called \"null\" would be looked for, and found. A string with",
+    "# a control character in it makes jq fail as well: a line break",
+    "# would end the record there, and what follows it would not be read",
+    "# — nor would the separator, in a field, be told from one.",
     "run=$(gh api \"repos/$REPO/actions/runs/$RUN_ID\" \\",
-    "--jq 'def text: if type == \"string\" then . elif . == null then \"\" else error(\"not a string\") end;",
+    "--jq 'def text: if type == \"string\" then (if any(explode[]; . < 32 or . == 127) then error(\"a control character\")",
+    "else . end) elif . == null then \"\" else error(\"not a string\") end;",
     "[(.head_sha | text), (.head_branch | text), (.head_repository.full_name | text), (.created_at | text)] | join(\"\\u001f\")') \\",
     "|| { echo \"::error::could not read what run $RUN_ID was\"; exit 1; }",
     "IFS=$sep read -r run_sha branch head_repo created <<< \"$run\" || true",
-    "if [[ \"$run_sha\" != \"$HEAD_SHA\" || -z \"$branch\" ]] \\",
-    "|| [[ ! \"$head_repo\" =~ ^[^/]+/[^/]+$ ]] \\",
+    "if [[ \"$run_sha\" != \"$HEAD_SHA\" ]] || ! ref_ok \"$branch\" \\",
+    "|| [[ ! \"$head_repo\" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] \\",
     "|| [[ ! \"$created\" =~ $time_re ]] || ! in_calendar \"$created\"; then",
     "# The repository of the head has to be an owner and a name, and",
     "# nothing more: the listing below is asked for by that owner.",
@@ -294,7 +312,10 @@ LOOKUP_SCRIPT = [
     "# like a later pull request on a branch brought back to the run's",
     "# commit, with the one that started the run pushed over, as the one",
     "# itself with the times off; nothing is written either way.",
-    "# Every line is checked for its shape first, and a pull request met",
+    "# Every line is checked for its shape first — a branch name as git",
+    "# allows one, an owner and a repository name of what they are made",
+    "# of, times in the calendar, a closing time not before the opening —,",
+    "# and a pull request met",
     "# twice counts once: the pages of the listing are asked for one after",
     "# the other, and one opened in the meantime moves them on by one, so",
     "# that the last of a page is the first of the next. Met twice and said",
@@ -313,9 +334,11 @@ LOOKUP_SCRIPT = [
     "[[ \"$state\" =~ ^(open|closed)$ ]] || shaped=no",
     "[[ \"$merged\" =~ ^(yes|no)$ ]] || shaped=no",
     "[[ \"$oid\" =~ ^[0-9a-f]{40}$ ]] || shaped=no",
-    "[ -n \"$ref\" ] || shaped=no",
+    "ref_ok \"$ref\" || shaped=no",
     "[[ \"$opened\" =~ $time_re ]] && in_calendar \"$opened\" || shaped=no",
-    "if [ -n \"$owner\" ] && [ -n \"$name\" ]; then place=named",
+    "if [ -n \"$owner\" ] && [ -n \"$name\" ]; then",
+    "place=named",
+    "[[ \"$owner\" =~ $owner_re && \"$name\" =~ $name_re ]] || shaped=no",
     "elif [ -z \"$owner\" ] && [ -z \"$name\" ]; then place=none",
     "else shaped=no; place=none",
     "fi",
@@ -323,9 +346,13 @@ LOOKUP_SCRIPT = [
     "if [ \"$merged\" != no ] || [ -n \"$closed\" ]; then shaped=no; fi",
     "else",
     "[[ \"$closed\" =~ $time_re ]] && in_calendar \"$closed\" || shaped=no",
+    "# Closed before it was opened, by the times: one of the two is wrong,",
+    "# and either may be the one that leaves it out.",
+    "if [ \"$shaped\" = yes ] && [[ \"$(stamp \"$closed\")\" < \"$(stamp \"$opened\")\" ]]; then shaped=no; fi",
     "fi",
     "if [ \"$shaped\" = no ]; then",
-    "echo \"::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened\"",
+    "echo \"::error::a line of the listing's answer is not as expected: $number $state $merged $oid $closed $opened\" \\",
+    "\"(its branch and the repository of its head are checked too, and not shown)\"",
     "return 1",
     "fi",
     "line=\"$number$sep$state$sep$merged$sep$oid$sep$ref$sep$owner$sep$name$sep$closed$sep$opened\"",
@@ -386,11 +413,12 @@ LOOKUP_SCRIPT = [
     "# in the repository the run's head is in: open, closed and merged",
     "# alike, from a fork or from a branch of this repository, and from a",
     "# branch that is gone since. Nothing else says which pull",
-    "# requests from a fork are on that branch. A run names the pull",
-    "# request that started it only for one from a branch of this",
-    "# repository, not for one from a fork: of the latest 60 runs of pull",
-    "# request events in each of two repositories (2026-11-27), every one",
-    "# from a fork, none named its pull request. Not the search for the",
+    "# requests from a fork are on that branch. Nor does the run say which",
+    "# one started it: it lists those that are open with its head commit",
+    "# or its branch, and GitHub's own description of the field says they",
+    "# are \"not necessarily\" the one that started it. Of the latest 60",
+    "# runs of pull request events in each of two repositories",
+    "# (2026-11-27), every one from a fork, none listed any. Not the search for the",
     "# head commit: it left a pull request from a fork out now and then —",
     "# of twelve closed ones looked at on 2026-11-26, one; of twelve in",
     "# each of two repositories a day later, none — and one left out is",
@@ -406,7 +434,8 @@ LOOKUP_SCRIPT = [
     "# same way: read as an empty one, it would end the listing there.",
     "rows=$(gh api -X GET \"repos/$REPO/pulls\" -f \"head=${head_repo%%/*}:$branch\" -f state=all -f per_page=100 \\",
     "--paginate \\",
-    "--jq 'def text: if type == \"string\" then . elif . == null then \"\" else error(\"not a string\") end;",
+    "--jq 'def text: if type == \"string\" then (if any(explode[]; . < 32 or . == 127) then error(\"a control character\")",
+    "else . end) elif . == null then \"\" else error(\"not a string\") end;",
     "if type != \"array\" then error(\"not an array\") else .[] end",
     "| [(.number | if type == \"number\" and (. == floor) then tostring else error(\"not a whole number\") end),",
     "(.state | text), ((.merged_at | text) as $merged | if $merged == \"\" then \"no\" else \"yes\" end),",
@@ -437,12 +466,14 @@ LOOKUP_SCRIPT = [
 # hands them over, a line each.
 RUN_ID = "123"
 RUN_ARGV = ["api", f"repos/o/r/actions/runs/{RUN_ID}", "--jq", "\n".join([
-    'def text: if type == "string" then . elif . == null then "" else error("not a string") end;',
+    'def text: if type == "string" then (if any(explode[]; . < 32 or . == 127) then error("a control character")',
+    'else . end) elif . == null then "" else error("not a string") end;',
     '[(.head_sha | text), (.head_branch | text), (.head_repository.full_name | text), (.created_at | text)] '
     '| join("\\u001f")',
 ])]
 LIST_JQ = "\n".join([
-    'def text: if type == "string" then . elif . == null then "" else error("not a string") end;',
+    'def text: if type == "string" then (if any(explode[]; . < 32 or . == 127) then error("a control character")',
+    'else . end) elif . == null then "" else error("not a string") end;',
     'if type != "array" then error("not an array") else .[] end',
     '| [(.number | if type == "number" and (. == floor) then tostring else error("not a whole number") end),',
     '(.state | text), ((.merged_at | text) as $merged | if $merged == "" then "no" else "yes" end),',
@@ -664,10 +695,12 @@ def test_lookup_reads_the_run_first_and_then_lists_by_its_head(tmp_path, stand_i
 @pytest.mark.skipif(BASH is None, reason="needs bash")
 @pytest.mark.parametrize("branch, repo", [
     ("feature/x", "someone/fork"),
-    ("feature/x#1?*&=(1)", "someone/fork"),         # passed as it is, as one argument, whatever it holds
-    ("feature/x y", "someone/fork"),
+    # Passed as it is, as one argument, whatever git allows in a branch name.
+    ("feature/x#1&=(1)", "someone/fork"),
+    ("feature/$(touch${IFS}pwned);x'\"|y`id`", "someone/fork"),
     ("dependabot/npm_and_yarn/dir/pkg-1.2.3", "an-org/fork"),
     ("x", "acme/widgets"),                          # from a branch of this repository
+    ("Feature/X", "Some-One/My.Fork_2"),
 ])
 def test_lookup_asks_for_the_head_the_run_names(tmp_path, stand_in, branch, repo):
     """The head asked for is the owner of the repository the run's head is in,
@@ -939,7 +972,24 @@ def test_lookup_reads_times_that_are_in_the_calendar(tmp_path, stand_in, created
     _run_row(repo="someone/"),                           # … nor without a name
     _run_row(repo="/fork"),
     _run_row(repo="someone/fork/extra"),                 # … nor as more than an owner and a name
+    _run_row(repo="someone"),
+    _run_row(repo="some one/fork"),                      # … each of what it is made of
+    _run_row(repo="someone/fo:rk"),
     _run_row(branch=""),                                 # the branch is not named
+    # … or by a name git does not allow: none is a branch the run was on.
+    _run_row(branch=" "),
+    _run_row(branch="feature/x "),
+    _run_row(branch="feature/x?"),
+    _run_row(branch="feature/x*"),
+    _run_row(branch="feature..x"),
+    _run_row(branch="feature/x.lock"),
+    _run_row(branch="/feature"),
+    _run_row(branch="feature/"),
+    _run_row(branch="feature//x"),
+    _run_row(branch=".feature"),
+    _run_row(branch="feature@{1}"),
+    _run_row(branch="feature~1"),
+    _run_row(branch="@"),
     _run_row(created=""),                                # no creation time: closed ones could not be told apart
     _run_row(created="2026-11-26 12:00:00 GMT"),
     # Of the shape of a time, and no time there is. Told apart digit by digit,
@@ -1000,7 +1050,8 @@ def _not_as_expected(row: str) -> str:
     """What the step says about a line of the listing it cannot read."""
     fields = row.split(SEP) + [""] * 9
     return "::error::a line of the listing's answer is not as expected: " + " ".join(
-        [fields[0], fields[1], fields[2], fields[3], fields[7], fields[8]])
+        [fields[0], fields[1], fields[2], fields[3], fields[7], fields[8]]) + \
+        " (its branch and the repository of its head are checked too, and not shown)"
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
@@ -1018,6 +1069,14 @@ def _not_as_expected(row: str) -> str:
     _row(42, "open", "abc"),                           # not a commit SHA
     _row(42, "open", SHA[:-1]),
     _row(42, "open", SHA, branch=""),                  # the branch is not named
+    # … or by a name git does not allow. Told from the run's by the letter, it
+    # would leave the pull request out as one of another branch, and the other
+    # be written to.
+    _row(42, "open", SHA, branch=" "),
+    _row(42, "open", SHA, branch="feature/x "),
+    _row(42, "open", SHA, branch="feature..x"),
+    _row(42, "open", SHA, branch="feature/x?"),
+    _row(42, "closed", SHA, closed=AFTER, branch="feature/x.lock"),
     _row(42, "closed", SHA),                           # closed, and no time given
     _row(42, "closed", SHA, merged="yes", closed="yesterday"),
     _row(42, "open", SHA, closed=AFTER),               # open, and a time of closing
@@ -1036,9 +1095,15 @@ def _not_as_expected(row: str) -> str:
     _row(42, "closed", SHA, closed="2026-04-31T12:00:00Z"),
     _row(42, "closed", SHA, closed="1900-02-29T12:00:00Z"),
     _row(42, "closed", SHA, closed="2026-11-26T24:00:00Z"),
+    # Closed before it was opened: one of the two times is wrong, and either
+    # may be the one that leaves it out.
+    _row(42, "closed", SHA, closed=BEFORE, opened=CREATED),
+    _row(42, "closed", SHA, merged="yes", closed="2026-11-24T12:00:00Z"),
     # The owner and the name of the head repository: both, or neither.
     _row(42, "open", SHA, repo="/fork"),
     _row(42, "open", SHA, repo="someone/"),
+    _row(42, "open", SHA, repo="some one/fork"),       # … each of what it is made of
+    _row(42, "open", SHA, repo="someone/fo:rk"),
     "42" + SEP + "open",                               # fields missing altogether
 ])
 def test_lookup_fails_when_a_line_of_the_listing_is_not_as_expected(tmp_path, stand_in, row):
@@ -1212,6 +1277,11 @@ def test_lookup_fails_when_the_api_names_no_branch_of_the_run(tmp_path, stand_in
     {"head_branch": ["feature/x"]},
     {"head_repository": {"full_name": {"name": "fork"}}},
     {"created_at": 1764158400},
+    # A string with a control character in it. Read as it comes, a line break
+    # would end the record there, and what follows it would not be read.
+    {"created_at": CREATED + "\nextra"},
+    {"head_branch": "feature/x\u001fother"},
+    {"head_branch": "feature/x\u007f"},
 ])
 def test_lookup_fails_when_the_api_says_a_field_of_the_run_in_another_shape_than_a_string(tmp_path, stand_in, change):
     """jq fails on it, which fails gh, which fails the step: before the listing
@@ -1243,6 +1313,11 @@ def test_lookup_fails_when_a_page_of_the_listing_is_not_a_list(tmp_path, stand_i
 @pytest.mark.parametrize("change, line", [
     ({"state": "locked"}, _row(8, "locked", OTHER)),                             # not a state the API documents
     ({"head": {"sha": OTHER, "ref": None, "repo": OF_THE_HEAD}}, _row(8, "open", OTHER, branch="")),
+    ({"head": {"sha": OTHER, "ref": " ", "repo": OF_THE_HEAD}}, _row(8, "open", OTHER, branch=" ")),
+    ({"head": {"sha": OTHER, "ref": "feature/x", "repo": {"owner": {"login": "some one"}, "name": "fork"}}},
+     _row(8, "open", OTHER, repo="some one/fork")),
+    ({"closed_at": BEFORE, "state": "closed", "created_at": CREATED},              # closed before it was opened
+     _row(8, "closed", OTHER, closed=BEFORE, opened=CREATED)),
     ({"head": {"sha": OTHER, "ref": "feature/x", "repo": {"owner": {"login": "someone"}}}},
      _row(8, "open", OTHER, repo="someone/")),                                    # the repository by its owner only
     ({"head": {"sha": None, "ref": "feature/x", "repo": OF_THE_HEAD}}, _row(8, "open", "")),   # no head commit
@@ -1280,6 +1355,12 @@ def test_lookup_fails_on_what_the_listing_says_of_a_pull_request_that_is_not_as_
      "head": {"sha": OTHER, "ref": "feature/x", "repo": {"owner": {"login": 5}, "name": "fork"}}},
     {**_as_the_api_lists(8, "open", OTHER, OF_THE_HEAD), "head": "feature/x"},
     "not a pull request",
+    # A string with a control character in it: a line break would end the line
+    # there, and the separator would pass for one between two fields.
+    {**_as_the_api_lists(8, "open", OTHER, OF_THE_HEAD), "head": {"sha": OTHER, "ref": "feature/x\n", "repo": OF_THE_HEAD}},
+    {**_as_the_api_lists(8, "open", OTHER, OF_THE_HEAD), "created_at": OPENED + "\n42"},
+    {**_as_the_api_lists(8, "open", OTHER, OF_THE_HEAD),
+     "head": {"sha": OTHER, "ref": "feature/x", "repo": {"owner": {"login": "someone"}, "name": "fork\u001fx"}}},
 ])
 def test_lookup_fails_when_the_api_says_a_field_of_a_pull_request_in_another_shape_than_a_string(tmp_path, stand_in, other):
     """A field in a shape that is neither a string nor null: jq fails on the

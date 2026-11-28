@@ -255,7 +255,7 @@ def test_lookup_step_reads_the_run_then_lists_by_its_head(fake_gh, tmp_path):
     one query parameter, encoded whatever the branch name holds. Open, closed
     and merged pull requests are listed alike, and the step weighs each line
     as it reads it."""
-    branch = "feature/x#1?*&=(a b)"
+    branch = "feature/x#1&=(a)+b%20c"
     run = {"id": int(RUN_ID), "event": "pull_request", "head_sha": HEAD_SHA, "head_branch": branch,
            "head_repository": {"full_name": "SomeOne/Fork"}, "created_at": RUN_CREATED}
     before = "2026-11-25T13:00:00Z"
@@ -634,6 +634,19 @@ def test_fetch_merged_prs_pages_and_completes_truncated_file_lists(fake_gh):
     assert len(fake_gh.calls("GET", "/pulls/7/files")) == 2
 
 
+def test_fetch_merged_prs_keeps_the_longer_of_the_two_lists_of_files(fake_gh):
+    """The REST list is asked for where GitHub counts more files than GraphQL's
+    first hundred. Shorter than those hundred, it is no better than they are:
+    they are kept. (Either may still be short of the count — REST lists 3000 at
+    most — and is used as it is.)"""
+    files = [f"big/{i}" for i in range(150)]
+    fake_gh.merged = [merged_pr(7, "2026-01-01T00:00:00Z", "u", files)]   # counts 150; GraphQL has the first 100
+    fake_gh.merged_files[7] = files[:40]
+    prs = fetch_merged_prs(OWNER, NAME)
+    assert [f["path"] for f in prs[0]["files"]["nodes"]] == files[:100]
+    assert len(fake_gh.calls("GET", "/pulls/7/files")) == 1
+
+
 def test_fetch_merged_prs_freezes_the_sample_at_the_cutoff(fake_gh):
     """Newest first. PRs updated after the cutoff are skipped — and paging
     goes on past them instead of stopping at the first trimmed page."""
@@ -898,16 +911,17 @@ def test_action_requests_each_reviewer_then_posts_a_comment_that_matches(scenari
     # Read once at the start and once more right before the first request —
     # after the files were read and scored, and after it is known who has
     # reviewed: all that takes a while, in which the pull request can change —
-    # and once more before each request that follows, the reviews with it: a
-    # request takes time too, and gh waits before it sends a failed one again.
-    # And once more before the comment, which reports on the requests.
+    # and before each request that follows, who has reviewed first and the
+    # pull request after it, the last reading before the request: a request
+    # takes time too, and gh waits before it sends a failed one again. And once
+    # more before the comment, which reports on the requests.
     files = _at(scenario, "/files")
     reviews = _at(scenario, "/reviews")
     readings = _pr_readings(scenario)
     asks = _at(scenario, "/requested_reviewers")
     assert len(readings) == 5 and len(reviews) == 3 and len(asks) == 3
-    assert files[-1] < reviews[0] < readings[1] < asks[0] < readings[2] < reviews[1] < asks[1] \
-        < readings[3] < reviews[2] < asks[2] < readings[4] \
+    assert files[-1] < reviews[0] < readings[1] < asks[0] < reviews[1] < readings[2] < asks[1] \
+        < reviews[2] < readings[3] < asks[2] < readings[4] \
         < _at(scenario, f"/issues/{NUMBER}/comments")[0]
     # One request a reading, for the pull request and for where its branch is
     # at: no reading of the branch on its own.
@@ -1874,12 +1888,31 @@ def test_action_fails_when_it_cannot_tell_whether_the_pull_request_is_open(scena
     assert f"the state of pull request 7 came back as {state!r}, not OPEN, CLOSED or MERGED" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("user, kind", [("dependabot[bot]", None),      # says so in the name
+@pytest.mark.parametrize("user, kind", [("dependabot[bot]", "User"),    # GitHub says User; the name says bot
                                         ("some-integration", "Bot")])   # only GitHub knows
 def test_action_ignores_pull_requests_opened_by_bots(scenario, user, kind):
     scenario.pull.update(user=user, user_type=kind)
     assert action.main() == 0
     assert _no_writes(scenario) == [] and scenario.comments == []
+
+
+@pytest.mark.parametrize("over, said", [
+    pytest.param({"author": "dave"}, "the author of pull request 7 came back as 'dave', not an object", id="author"),
+    pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"requestedReviewer": "alice"}]}},
+                 "a requested reviewer of pull request 7 came back as 'alice', not an object", id="reviewer"),
+    pytest.param({"baseRef": ["main"]}, "the branch pull request 7 targets came back as ['main'], not an object",
+                 id="branch"),
+])
+def test_action_writes_nothing_when_an_object_of_the_answer_comes_back_as_something_else(scenario, capsys, over, said):
+    """Taken for null, an author that is not an object would pass for an account
+    that is gone — and get past the filters of the author and of bots — and a
+    requested reviewer for nobody, to be asked again. Raised instead: nothing is
+    read further, and nothing is written."""
+    scenario.pull_node = over
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    assert scenario.calls("GET", "/files") == []
+    assert f"error: gh api graphql -f failed: {said}" in capsys.readouterr().err
 
 
 def test_action_leaves_a_draft_alone_until_it_is_ready(scenario, capsys):
@@ -2138,11 +2171,22 @@ def test_action_keeps_a_place_for_a_request_whose_retry_is_refused(scenario, mon
 def test_action_counts_a_request_as_made_when_its_retry_is_refused_and_the_list_has_it_afterwards(
         scenario, monkeypatch, capsys):
     """As above, where the first try landed and the list did not show it yet,
-    neither right after nor after the wait; the second try is refused — the
-    right to ask is gone in the meantime. The list is read again after the
-    refusal, as after a lost answer, and has the request now: asked, once."""
+    neither right after nor after the wait, nor at the reading of the pull
+    request before the try again; the second try is refused — the right to ask
+    is gone in the meantime. The list is read again after the refusal, as after
+    a lost answer, and has the request now: asked, once."""
     scenario.drop_answer = "requested_reviewers"        # the first try: carried out, not answered
     real, readings = action._requested, []
+    pr_readings = itertools.count(1)
+
+    def lagging():
+        """The reading before the try again — the third of the run — does not show
+        the request yet either; the ones after it do."""
+        n = next(pr_readings)
+        scenario.pull_node = ({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []}}
+                              if n == 3 else {})
+
+    scenario.on_pr = lagging
 
     def requested(*args):
         readings.append(1)
@@ -2694,7 +2738,7 @@ def test_action_reads_again_when_the_pull_request_changes_while_it_is_known_who_
     reviewed is read again, so that the one who just reviewed is not asked."""
     def change():
         scenario.on_reviews = None
-        scenario.pull.update(head_sha="f" * 40)
+        scenario.pull.update(head_sha="f" * 40, changed_files=5)
         scenario.pull_files = ["java/b/H{i}.java" for i in range(5)]
         scenario.reviews = [{"user": {"login": "carol"}, "state": "APPROVED"}]
 
@@ -2741,6 +2785,7 @@ def _module_nobody_knows(scenario) -> None:
     (root / "java" / "c").mkdir()
     (root / "java" / "c" / "pom.xml").write_text("<project/>")
     scenario.pull_files = ["java/c/X.java"]
+    scenario.pull["changed_files"] = 1
 
 
 def _no_files(scenario) -> None:
@@ -2856,9 +2901,9 @@ def test_action_says_on_how_many_readings_the_files_came_back_empty_when_the_pul
 def test_action_fails_saying_the_pull_request_changed_when_no_list_ever_comes_and_it_keeps_changing(
         scenario, capsys):
     """Empty under every reading, and pushed to in between as well: the run
-    fails saying that the pull request changed five times while it was read, as
-    no run is sure to come for the last change; not how many lists came back
-    empty."""
+    fails saying that the pull request changed at each of the five readings, as
+    no run is sure to come for the last change, and that the list fell short of
+    GitHub's count at each."""
     pushes = itertools.count(1)
 
     def pushed_and_empty(n):
@@ -2872,7 +2917,8 @@ def test_action_fails_saying_the_pull_request_changed_when_no_list_ever_comes_an
     out, err = capsys.readouterr()
     assert out.count("got a new head while it was being read") == action.READS - 1
     assert "came back empty" not in out and "history:" not in out
-    assert (f"error: PR #{NUMBER}: its head or its base changed 5 times while it was being read; nothing was "
+    assert (f"error: PR #{NUMBER}: its head or its base changed while its files were being read, at 5 of 5 "
+            "readings, the last one included; at 5, the list of its files fell short of GitHub's count. Nothing was "
             "written, and no run is sure to come for the last change") in err
 
 
@@ -2926,22 +2972,98 @@ def test_action_fails_when_the_pull_request_keeps_changing_and_nothing_came_of_t
     assert _no_writes(scenario) == [] and scenario.comments == []
     assert _pull_reads(scenario) == 1 + 5
     err = capsys.readouterr().err
-    assert ("error: PR #7: its head or its base changed 5 times while it was being read; "
-            "nothing was written, and no run is sure to come for the last change") in err
+    assert ("error: PR #7: its head or its base changed while its files were being read, at 5 of 5 readings, the "
+            "last one included. Nothing was written, and no run is sure to come for the last change") in err
 
 
-def test_action_says_when_the_files_listed_are_fewer_than_github_counts(scenario, capsys):
+def test_action_reads_the_files_again_when_github_lists_fewer_than_it_counts(scenario, capsys):
     """GitHub counts the changed files on the pull request, and the files come
-    from a list of their own. Where the two disagree the recommendation was made
-    on less than the whole diff, and the log says so: quietly, it would look
-    like the diff was that small."""
+    from a list of their own. A list short of the count is not the list of the
+    pull request's files — a recommendation made on it would be made on part of
+    the diff — and it is read again, as after a change. The whole list, when it
+    comes, is what is scored, and the comment says nothing of a shortfall."""
+    whole = scenario.pull_files
+    scenario.pull_files = whole[:149]
+    readings = itertools.count(1)
+    scenario.on_pr = lambda: next(readings) == 2 and setattr(scenario, "pull_files", whole)   # after the first list
+    assert action.main() == 0
+    assert _readings_before_the_writes(scenario) == 3
+    body = scenario.comments[0]["body"]
+    assert REQUESTED in body and "Made on" not in body
+    out = capsys.readouterr().out
+    assert (f"note: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back with 149: "
+            "reading it again") in out
+    assert out.count("history:") == 1 and "the recommendation is made on those" not in out
+
+
+def test_action_says_in_the_comment_when_github_never_lists_all_the_files_it_counts(scenario, capsys):
+    """Short of the count at every reading, the fifth as well, and the pull
+    request as it was: the files listed are scored — they are all there is to
+    go by — and the comment says how many of how many they are. Quietly, it
+    would look like the diff was that small."""
     scenario.pull_files = scenario.pull_files[:149]
     assert action.main() == 0
-    assert "note: GitHub lists 150 changed files; the API returned 149" in capsys.readouterr().out
-    scenario.pull_files = scenario.pull_files + ["README.md"]        # as many as GitHub counts: nothing to say
-    assert action.main() == 0
+    assert _readings_before_the_writes(scenario) == 1 + action.READS
+    body = scenario.comments[0]["body"]
+    assert "\n> ℹ️ Made on 149 of the 150 files this PR changes: GitHub listed no more.\n" in body
+    assert REQUESTED in body
     out = capsys.readouterr().out
-    assert "changed files;" not in out and "updated recommendation comment" in out
+    assert out.count("and its list of them came back with 149: reading it again") == action.READS - 1
+    assert (f"note: PR #{NUMBER}: GitHub counts 150 changed files, and lists 149: the recommendation is made on "
+            "those") in out
+
+
+def test_action_takes_as_many_files_as_github_lists_of_a_pull_request_with_more(scenario, monkeypatch, capsys):
+    """GitHub lists so many files of a pull request and no more (FILES_LISTED;
+    3000 in its documentation). A pull request with more is not read again for
+    them — no more are to be had — and the comment says what the recommendation
+    is made on."""
+    monkeypatch.setattr(action, "FILES_LISTED", 120)
+    scenario.pull_files = scenario.pull_files[:120]
+    assert action.main() == 0
+    assert _readings_before_the_writes(scenario) == 2
+    body = scenario.comments[0]["body"]
+    assert "\n> ℹ️ Made on 120 of the 150 files this PR changes: GitHub listed no more (it lists 120 at most).\n" in body
+    assert "reading it again" not in capsys.readouterr().out
+
+
+def test_action_reads_the_files_again_when_github_counts_them_only_at_the_reading_after_the_list(scenario, capsys):
+    """GitHub counted no changed files at the first reading — a diff it had not
+    worked out yet — and the list came back empty; at the reading after the
+    list, it counts them. Not a pull request without files: the list is read
+    again, and what comes then is scored. Gone by the first count, the run would
+    end with nothing recommended, and nothing said."""
+    whole = scenario.pull_files
+    scenario.pull_files, scenario.pull["changed_files"] = [], 0
+    readings = itertools.count(1)
+
+    def worked_out():
+        if next(readings) == 2:
+            scenario.pull_files, scenario.pull["changed_files"] = whole, 150
+
+    scenario.on_pr = worked_out
+    assert action.main() == 0
+    body = scenario.comments[0]["body"]
+    assert REQUESTED in body and body.endswith("\n" + record(*ORDER))
+    out = capsys.readouterr().out
+    assert (f"note: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back empty: "
+            "reading it again") in out
+    assert "no changed files" not in out
+
+
+def test_action_says_how_often_the_pull_request_changed_and_how_often_its_list_fell_short(scenario, capsys):
+    """Empty at the first four readings, and pushed to under the fifth: the run
+    fails, for no run is sure to come for the last change, and says that it
+    changed at one reading of five — not at five — and that the list fell short
+    at four."""
+    _lists_no_files(scenario, lambda n: n <= 4)
+    scenario.on_files = lambda: scenario.pull.update(head_sha="f" * 40)     # only the fifth lists any
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    err = capsys.readouterr().err
+    assert (f"error: PR #{NUMBER}: its head or its base changed while its files were being read, at 1 of 5 "
+            "readings, the last one included; at 4, the list of its files fell short of GitHub's count. Nothing was "
+            "written, and no run is sure to come for the last change") in err
 
 
 def test_action_recommends_for_the_head_the_pull_request_has_when_it_writes(scenario, capsys):
@@ -2949,7 +3071,7 @@ def test_action_recommends_for_the_head_the_pull_request_has_when_it_writes(scen
     the old head, and reviewers asked on them would be asked for a diff that is
     gone. The files of the new head are read and scored instead."""
     def push():
-        scenario.pull["head_sha"] = "f" * 40
+        scenario.pull.update(head_sha="f" * 40, changed_files=5)
         scenario.pull_files = ["java/b/H{i}.java" for i in range(5)]
         scenario.on_files = None
 
@@ -2992,7 +3114,7 @@ def test_action_scores_the_files_of_the_new_diff_when_the_pull_request_is_retarg
         if method == "GET" and f"/pulls/{NUMBER}/files" in path:
             pages.append(1)
             if len(pages) == 2:                                        # the old files are read: two pages
-                scenario.pull["base_ref"] = "main"
+                scenario.pull.update(base_ref="main", changed_files=5)
                 scenario.pull_files = [f"java/b/H{i}.java" for i in range(5)]     # the diff against main
         return answer
 
@@ -3048,6 +3170,7 @@ def test_action_scores_the_files_of_the_new_diff_when_the_base_branch_moved(scen
     def move():
         _moved(scenario, "b" * 40)
         scenario.pull_files = ["java/c/X.java"]       # the diff against the new tip
+        scenario.pull["changed_files"] = 1
         scenario.on_files = None
 
     scenario.on_files = move
@@ -3068,8 +3191,8 @@ def test_action_fails_when_the_base_branch_keeps_moving_while_it_is_read(scenari
     assert _no_writes(scenario) == [] and scenario.comments == []
     assert _pull_reads(scenario) == 1 + 5
     out, err = capsys.readouterr()
-    assert ("error: PR #7: its head or its base changed 5 times while it was being read; "
-            "nothing was written, and no run is sure to come for the last change") in err
+    assert ("error: PR #7: its head or its base changed while its files were being read, at 5 of 5 readings, the "
+            "last one included. Nothing was written, and no run is sure to come for the last change") in err
     assert out.count("the tip of its base branch moved") == 4
 
 
@@ -3190,6 +3313,7 @@ def test_action_recommends_once_the_pull_request_stops_changing_while_it_is_read
             scenario.pull["head_sha"] = "abcd"[len(reads) - 1] * 40
             if len(reads) == 4:                    # the last push changes the files as well
                 scenario.pull_files = ["java/b/H{i}.java" for i in range(5)]
+                scenario.pull["changed_files"] = 5
 
     scenario.on_files = push
     assert action.main() == 0
@@ -3219,8 +3343,8 @@ def test_action_fails_when_the_pull_request_keeps_changing_while_it_is_read(scen
     assert _no_writes(scenario) == [] and scenario.comments == []
     assert _pull_reads(scenario) == 1 + 5                        # the fifth reading is the last: not begun again
     err = capsys.readouterr().err
-    assert ("error: PR #7: its head or its base changed 5 times while it was being read; "
-            "nothing was written, and no run is sure to come for the last change") in err
+    assert ("error: PR #7: its head or its base changed while its files were being read, at 5 of 5 readings, the "
+            "last one included. Nothing was written, and no run is sure to come for the last change") in err
 
 
 # ---------- read again before each request but the first ----------
@@ -3296,6 +3420,47 @@ def test_action_fails_when_the_pull_request_got_another_head_or_branch_before_an
     assert said in err and NO_RECORD in err and "error: PR #" not in out
 
 
+def test_action_reads_who_has_reviewed_before_the_pull_request_ahead_of_another_request(scenario, capsys):
+    """Before the second request, who has submitted a review is read first, and
+    the pull request after it: that is the last reading before the request.
+    Here the pull request is pushed to while the reviews are being listed. The
+    other way round, the reading before would have found it as it was, and the
+    request would have gone out for a diff that is gone."""
+    _after_the_first_request(scenario, lambda: setattr(
+        scenario, "on_reviews", lambda: scenario.pull.update(head_sha="f" * 40)))
+    assert action.main() == 1
+    assert _asked(scenario) == ["alice"] and _issue_writes(scenario) == [] and scenario.comments == []
+    after = scenario.requests[_at(scenario, "requested_reviewers")[-1] + 1:]
+    assert [(method, path.split("?")[0]) for method, path, _ in after] == [
+        ("GET", f"/{SLUG}/pulls/{NUMBER}/reviews"), ("POST", "/graphql")]
+    assert f"error: PR #{NUMBER} got a new head while reviews were being requested" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("seen_at, asked, said, recorded", [
+    pytest.param(3, ["alice"], "Reviews requested from @alice. Not asked, as this action asks at most 3 reviewers per "
+                 "pull request: @BobHu and @carol.", record("zed", "alice", "yan"), id="before-a-request"),
+    pytest.param(5, ["alice", "bobhu"], "Reviews requested from @alice and @BobHu. Not asked, as this action asks at "
+                 "most 3 reviewers per pull request: @carol.", record("zed", "alice", "bobhu", "yan"),
+                 id="before-the-comment"),
+])
+def test_action_holds_the_place_of_a_request_an_earlier_run_could_not_confirm_once_it_shows(
+        scenario, capsys, seen_at, asked, said, recorded):
+    """An earlier run asked yan and could not confirm it; at the start of this
+    run yan is on neither list, and nothing is held for them. The request shows
+    on the pull request at a later reading — before the second request, or only
+    before the comment — and from then on it holds its place: no one more is
+    asked in it, and the record the comment keeps has them."""
+    scenario.comments = [_old("zed", unconfirmed=["yan"])]
+    readings = itertools.count(1)
+    scenario.on_pr = lambda: next(readings) == seen_at and scenario.pull["requested_reviewers"].append("yan")
+    assert action.main() == 0
+    assert _asked(scenario) == asked
+    body = scenario.comments[0]["body"]
+    assert said in body and body.endswith("\n" + recorded)
+    assert ("note: the review request an earlier run could not confirm for @yan is to be seen on the pull request "
+            "now: their place is held") in capsys.readouterr().out
+
+
 def test_action_finds_on_the_list_who_a_run_that_stopped_asked(scenario, capsys):
     """The run before asked alice, and stopped: the pull request got a new
     head. No comment keeps the record, and none is needed — the next run finds
@@ -3336,19 +3501,19 @@ def test_action_does_not_send_a_request_again_when_the_pull_request_changed_whil
     assert ("error: PR #" in err and "while reviews were being requested" in err) is (code == 1)
 
 
-def test_action_keeps_the_place_of_a_try_that_may_have_landed_when_the_pull_request_cannot_be_read_before_the_try_again(
-        scenario, monkeypatch):
+def test_action_fails_when_the_pull_request_cannot_be_read_before_a_request_is_sent_again(
+        scenario, monkeypatch, capsys):
     """As above, where the pull request cannot be read in the wait: the reading
-    is refused, and the try that follows the wait is not sent. What is raised
-    is the failure of the try before, not the refusal of the reading. Taken for
-    the answer to the request, a refusal would be one that says it was not
-    carried out: the place would be free, and a third person told in it. The
-    try before left open whether it landed, so the place is kept, as after any
-    try that was not confirmed."""
+    is refused. Whether the pull request is still as it was read for the run is
+    not known, nor whether the first try landed. The request is not sent again,
+    nobody else is asked, no comment is posted, and the run fails, saying both:
+    taken for the answer to the request, the refusal would say it was not
+    carried out, and gone on from, the requests that follow would be sent on the
+    strength of a reading that may no longer hold. The next run goes by the pull
+    request's list of requested reviewers for alice."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
     scenario.fail_queue.append(("requested_reviewers", 502, 1))   # the first try for alice: not confirmed
     readings = []
-    refused = {"errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}], "data": None}
 
     def before_the_try_again(text, body):
         """The reading before the try that follows the wait is refused: the third
@@ -3356,20 +3521,40 @@ def test_action_keeps_the_place_of_a_try_that_may_have_landed_when_the_pull_requ
         if "baseRef {" in text:
             readings.append(1)
             if len(readings) == 3:
-                return 200, refused
+                return 200, FORBIDDEN
         return None
 
     scenario.graphql_as = before_the_try_again
+    assert action.main() == 1
+    assert _asked(scenario) == ["alice"] and _issue_writes(scenario) == [] and scenario.comments == []
+    assert len(readings) == _pull_reads(scenario) == 3
+    assert (f"error: gh api {SLUG}/pulls/{NUMBER}/requested_reviewers failed: review request for @alice: it is not "
+            "known whether it landed (injected 502 (HTTP 502)), and the pull request could not be read before it was "
+            "to be sent again (GraphQL answered with errors: FORBIDDEN: Resource not accessible by integration)"
+            ) in capsys.readouterr().err
+
+
+def test_action_does_not_send_a_request_again_that_the_reading_before_it_finds_on_the_list(
+        scenario, monkeypatch, capsys):
+    """The first try of the request for alice was not confirmed, and she was on
+    neither list at the asking after it nor at the one after the wait. The
+    reading of the pull request before the try again finds her requested — a
+    request can take a moment to show. It landed: it is not sent again."""
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.fail_queue.append(("requested_reviewers", 502, 1))   # the first try for alice: not confirmed
+    readings = itertools.count(1)
+    scenario.on_pr = lambda: next(readings) == 3 and scenario.pull["requested_reviewers"].append("alice")
     assert action.main() == 0
-    assert _asked(scenario) == ["alice", "bobhu", "carol"] and len(scenario.comments) == 1
+    assert _asked(scenario) == ORDER                               # alice once
     body = scenario.comments[0]["body"]
-    assert "Reviews requested from @BobHu and @carol." in body and NOT_CONFIRMED in body
-    assert "Could not request" not in body and "FORBIDDEN" not in body
-    assert body.endswith("\n" + record("bobhu", "carol", unconfirmed=["alice"]))
-    assert len(readings) == _pull_reads(scenario) == 6     # once more before each request that follows, and the comment
+    assert REQUESTED in body and body.endswith("\n" + record(*ORDER))
+    out = capsys.readouterr().out
+    assert ("note: the review request for @alice was not to be found as soon as its answer went astray, and is by "
+            "the reading before it was to be sent again: taken as done") in out
 
 
-@pytest.mark.parametrize("answered", ["nothing, three times", "errors"], ids=["no-answer", "errors"])
+@pytest.mark.parametrize("answered", ["nothing, three times", "errors", "another shape"],
+                         ids=["no-answer", "errors", "another-shape"])
 def test_action_fails_when_it_cannot_read_the_pull_request_again_before_another_request(
         scenario, capsys, answered):
     """The reading before the second request fails. Whether the pull request is
@@ -3385,14 +3570,17 @@ def test_action_fails_when_it_cannot_read_the_pull_request_again_before_another_
         if len(readings) == 2:
             if answered == "errors":
                 scenario.graphql_as = lambda text, body: (200, FORBIDDEN) if "baseRef {" in text else None
-            else:
+            elif answered == "nothing, three times":
                 scenario.fail_queue.append(("graphql", 502, 3))
+        if len(readings) == 3 and answered == "another shape":
+            scenario.pull_node = {"author": "dave"}        # this very reading: called before it is answered
 
     scenario.on_pr = before
     assert action.main() == 1
     assert _asked(scenario) == ["alice"] and _issue_writes(scenario) == [] and scenario.comments == []
-    said = ("GraphQL answered with errors: FORBIDDEN: Resource not accessible by integration"
-            if answered == "errors" else "gh: injected 502 (HTTP 502)")
+    said = {"errors": "GraphQL answered with errors: FORBIDDEN: Resource not accessible by integration",
+            "nothing, three times": "gh: injected 502 (HTTP 502)",
+            "another shape": "the author of pull request 7 came back as 'dave', not an object"}[answered]
     err = capsys.readouterr().err
     assert f"error: gh api graphql -f failed: {said}" in err and NO_RECORD in err
 
@@ -3698,6 +3886,16 @@ ANOTHER_SHAPE = [            # a field as it must not come back, and what is sai
                  "the author of pull request 7 came back as 7, not a string"),
     pytest.param({"author": {"login": "dave", "__typename": 1}},
                  "the type of the account that opened pull request 7 came back as 1, not a string"),
+    # Taken for null, an author that is not an object would pass for an account
+    # that is gone, past the filters of the author and of bots.
+    pytest.param({"author": "dave"}, "the author of pull request 7 came back as 'dave', not an object"),
+    pytest.param({"author": ["dave"]}, "the author of pull request 7 came back as ['dave'], not an object"),
+    pytest.param({"author": {}}, "the author of pull request 7 came back as {}, without a login and a type"),
+    pytest.param({"author": {"login": "dave"}},
+                 "the author of pull request 7 came back as {'login': 'dave'}, without a login and a type"),
+    pytest.param({"author": {"login": " ", "__typename": "User"}},
+                 "the author of pull request 7 came back as {'login': ' ', '__typename': 'User'}, without a login and "
+                 "a type"),
     pytest.param({"headRefOid": None}, "the head commit of pull request 7 came back as '', not a commit SHA"),
     pytest.param({"headRefOid": "main"}, "the head commit of pull request 7 came back as 'main', not a commit SHA"),
     pytest.param({"headRefOid": HEAD_SHA[:-1]},
@@ -3706,6 +3904,11 @@ ANOTHER_SHAPE = [            # a field as it must not come back, and what is sai
     pytest.param({"baseRef": {}}, "the branch pull request 7 targets came back as None, not the name of a branch"),
     pytest.param({"baseRef": {"name": "  "}},
                  "the branch pull request 7 targets came back as '  ', not the name of a branch"),
+    pytest.param({"baseRef": "main"}, "the branch pull request 7 targets came back as 'main', not an object"),
+    pytest.param({"state": "MERGED", "baseRef": ["main"]},
+                 "the branch pull request 7 targets came back as ['main'], not an object"),
+    pytest.param({"baseRef": {"name": "main", "target": "abc"}},
+                 "the tip of branch 'main' of acme/widgets came back as 'abc', not an object"),
     pytest.param({"reviewRequests": None}, NO_LIST),
     pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": {}}}, NO_LIST),
     pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": "false"}, "nodes": []}}, NO_LIST),
@@ -3717,6 +3920,13 @@ ANOTHER_SHAPE = [            # a field as it must not come back, and what is sai
                  "a requested reviewer of pull request 7 came back as 7, not a string"),
     pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [7]}},
                  "a requested reviewer of pull request 7 came back as 7, not an object"),
+    # Taken for nobody, a reviewer who is requested would be asked again.
+    pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"requestedReviewer": "alice"}]}},
+                 "a requested reviewer of pull request 7 came back as 'alice', not an object"),
+    pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"requestedReviewer": {"login": None}}]}},
+                 "a requested reviewer of pull request 7 came back as None, not a string"),
+    pytest.param({"reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"requestedReviewer": {"login": " "}}]}},
+                 "a requested reviewer of pull request 7 came back as ' ', not a login"),
 ]
 
 
@@ -3764,8 +3974,9 @@ def test_pr_fields_raises_github_s_silence_on_the_branch_as_one_gh_would_not_ret
 
 @pytest.mark.parametrize("state, read", [("CLOSED", "closed"), ("MERGED", "merged")])
 def test_pr_fields_asks_nothing_of_the_branch_of_a_pull_request_that_is_not_open(state, read):
-    """Its branch may be gone since — the usual way of a merged one — and its
-    tip is compared for nobody: gone, or no commit, the answer raises nothing."""
+    """Its branch may be gone since — deleted after the pull request was merged
+    — and its tip is compared for nobody: gone, or no commit, the answer raises
+    nothing."""
     for base in (None, {"name": " main ", "target": None}, {"name": "main", "target": {"oid": "abc"}}):
         got = _fields(_node(state=state, baseRef=base))
         assert (got["state"], got["baseTip"]) == (read, "")
