@@ -1002,7 +1002,14 @@ event ("Inputs").
   PR is read again: closed, a draft, at another head or on another branch by
   then, the recommendation is not written; where a request of the run holds a
   place, the comment that says the run stopped is, and the log says whether
-  the try before may have landed all the same. Should the recommendation of
+  the try before may have landed all the same. That reading counts as the
+  others do, with who has submitted a review read first while an earlier
+  run's request is not seen: a request it shows is taken in, and the comment,
+  and the comment that says the run stopped, are written as it shows them.
+  What is looked for after a try is then the text sent last; the try before
+  may have landed unseen with the text before, and shows as a copy of the
+  comment of the run, with the record as it was, until a later run that
+  writes edits the newest and takes it out. Should the recommendation of
   the run show only after the comments were listed for that comment, both are
   up — as for a comment that shows late, above — until a later run that writes
   edits the newest and takes the other out; both end with the record. Where no
@@ -1066,8 +1073,11 @@ event ("Inputs").
   the reminder. A request that shows on the list at none of the next run's
   readings of the PR is not caught, and that run may ask for one reviewer
   more; one that shows at any of them — the first, one between its requests,
-  one before a request sent again, the one before its comment, or the one
-  that finds the PR changed — holds its place from then on. A request this run
+  one before a request sent again, the looks at the PR's list and at the
+  reviews that tell whether a request whose answer went astray landed, the one
+  before its comment, one before the comment is sent again or written in place
+  of one gone, or the one that finds the PR changed — holds its place from
+  then on. A request this run
   sends the same reviewer and GitHub refuses settles that request only: the
   earlier one may show yet, and the comment then says what is to be seen of
   them, not to add them by hand.
@@ -1097,7 +1107,11 @@ event ("Inputs").
   such a run asked. A run that stops because the PR changed is not such a
   run: it posts the record (next item). A request of this run that it could
   not confirm, and that a later reading of the PR in the same run shows on
-  its list, is taken as made, and the comment says so. The other way round, a
+  its list, is taken as made, and the comment says so; one that a later
+  reading shows among those who have submitted a review is taken as reviewed —
+  not to be added by hand, which would tell them once more of a PR they have
+  reviewed — and holds its place as one not known to have reached them before
+  they reviewed. The other way round, a
   reviewer whose request could not be confirmed holds a place while the comment
   is up, landed or not, and may be asked once more when a later run finds
   nothing left of the request.
@@ -1122,13 +1136,20 @@ event ("Inputs").
   stop, the one that found the change included: an earlier run's request seen
   by then — its reviewer on the PR's list, or among those who have reviewed —
   keeps its place. Where no request of the run holds a place (each was
-  refused), nothing is posted. A push starts a run of its own, which
+  refused), nothing is posted — unless the run saw an earlier run's request
+  that it could not confirm: the comment that says the run stopped is posted
+  then, its record with that request as made, so that its place stays held
+  should the request be taken off later. A push starts a run of its own, which
   recommends for the new head, and edits that comment in place. With the
   `concurrency` block of the examples, that run waits for this one to end.
   Without it, it may write first: so the comments are listed again before
   that comment is written, and one of this action's that another run wrote
-  since this run listed them is not written over — the log names those asked
-  instead. That is looked at once, before the first try: a try sent again
+  since this run listed them — a text that is none of those listed then and
+  none this run wrote — is not written over: the log names those asked
+  instead. One new since with the text of one listed then is a copy of it that
+  shows late, with its record, and is written over, with or without the
+  `concurrency` block. That is looked at once, before the first try: a try
+  sent again
   after a wait can still write over the other run's comment, and a run of the
   new head that lists the comments before that comment is up and writes after
   it leaves the places of the run that stopped on no record, as for a run that
@@ -1571,7 +1592,14 @@ Not run on GitHub so far:
   again; the record of a run that stopped as the readings up to the stop show
   it; an earlier run's request held after this run's request for the same
   reviewer was refused; the failure on a review whose user is missing or in
-  another shape; and a login a record names twice counted once.
+  another shape; a login a record names twice counted once; what the reading
+  before the comment is sent again or written in place of one gone shows of
+  the requests, and the comment written as it shows them; what the looks after
+  an answer gone astray show of other requests; a request of the run that
+  could not be confirmed taken as reviewed once a later reading shows a
+  review; the comment of a stopped run posted for an earlier request seen
+  where no request of the run holds a place; and a late copy of an earlier
+  comment written over by that comment.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by

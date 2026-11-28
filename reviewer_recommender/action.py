@@ -130,6 +130,7 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -212,6 +213,15 @@ class Requests:
     # a few words): it changed while a review was being requested, and the run
     # stopped
     stopped: tuple[str, int, str] | None = None
+    # Of the requests an earlier run could not confirm: those no reading of
+    # this run has shown so far (`waiting`), and those a reading has — the
+    # place is theirs, confirmed on the record of this run (`seen`).
+    waiting: list[str] = field(default_factory=list)
+    seen: list[str] = field(default_factory=list)
+    # Takes in what a later reading shows — who is on the list of requested
+    # reviewers, who has submitted a review — as the readings of
+    # `_request_reviewers` are (`_run`: before the comment is written again).
+    observe: Callable[..., None] = field(default=lambda listed=(), reviewers=(): None, repr=False, compare=False)
 
 
 @dataclass
@@ -451,19 +461,41 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         why, code, what = outcome.stopped
         print(why, file=sys.stderr if code else sys.stdout)
         return _post_stopped(owner, name, pr_number, outcome, signals.ident, what, signals.earlier, code)
-    body = _render(top, modules, cfg, outcome, signals.ident, read_from=(read, other) if other else None,
-                   listed_of=listed_of)
+    def render() -> str:
+        return _render(top, modules, cfg, outcome, signals.ident, read_from=(read, other) if other else None,
+                       listed_of=listed_of)
+
+    body = render()
     print(f"--- comment ---\n{body}\n---------------")
     if dry_run:
         print("dry-run: nothing was posted and no reviewer was requested")
         return 0
-    try:
+    texts = [body]       # the texts this run's comment was sent with, the latest last
+
+    def check(doing: str) -> str:
         # The pull request is read again before the comment is sent again,
         # and before it is written another way after the one it was to edit
-        # was found gone: each time after a while, in which it may have changed.
-        _post_comment(owner, name, pr_number, body, signals.earlier,
-                      check=lambda doing: _unchanged(owner, name, pr_number, pr, doing,
-                                                     after="the recommendation was not written"))
+        # was found gone: each time after a while, in which it may have
+        # changed. Who has submitted a review is read first while a request of
+        # an earlier run is not seen, as before the comment. What the reading
+        # shows of the requests is taken in — the record has what the readings
+        # of the run showed — and the comment is written as it shows them from
+        # then on.
+        reviewers = submitted_reviewers(owner, name, pr_number) if outcome.waiting else set()
+        try:
+            now = _unchanged(owner, name, pr_number, pr, doing, after="the recommendation was not written")
+        except _Changed as changed:
+            outcome.observe(changed.listed, reviewers)      # for the record of the comment of a stopped run
+            raise
+        outcome.observe(now, reviewers)
+        if (text := render()) != texts[-1]:
+            texts.append(text)
+            print(f"note: the reading of PR #{pr_number} {doing} shows more of the review requests than the "
+                  f"comment did: it is written as that reading shows them\n--- comment ---\n{text}\n---------------")
+        return texts[-1]
+
+    try:
+        _post_comment(owner, name, pr_number, body, signals.earlier, check=check)
     except _Changed as changed:
         print(changed.why, file=sys.stderr if changed.code else sys.stdout)
         if changed.unsure is not None:
@@ -475,7 +507,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         # comment of this run, where it is up by then. Where no request holds a
         # place, nothing more is written.
         return _post_stopped(owner, name, pr_number, outcome, signals.ident, changed.what, signals.earlier,
-                             changed.code, ours=body, may_be_up=changed.unsure is not None)
+                             changed.code, ours=texts, may_be_up=changed.unsure is not None)
     except _Unsure as e:
         # The answer to a try did not confirm it, and the pull request could
         # not be read before it was to be sent again: not sent again, and the
@@ -492,24 +524,30 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
 
 
 def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, ident, what: str,
-                  earlier: list[Comment], code: int, ours: str = "", may_be_up: bool = False) -> int:
+                  earlier: list[Comment], code: int, ours: list[str] | tuple[str, ...] = (),
+                  may_be_up: bool = False) -> int:
     """Post the comment of a run that stopped once it had requested a review:
     no recommendation, what became of the requests, and the record. Without
     the record, the next run would not know whom this one asked, and would ask
     `budget` more. Returns `code`. Where no request of this run holds a place
-    — none was sent, or each was refused — nothing is posted: the earlier
-    comments keep the record as it was.
+    — none was sent, or each was refused — nothing is posted, and the earlier
+    comments keep the record as it was; unless a request an earlier run could
+    not confirm was seen on this run (`seen`): the record then has it as
+    landed, and its place stays held should the request be taken off later.
 
     `earlier` are this action's comments as listed before anything was
-    written; `ours` the body of this run's recommendation, where it was sent
+    written; `ours` the texts of this run's recommendation, where it was sent
     and `may_be_up` — its answer did not confirm it. The comments are listed
-    again first. One of them that is new since, or another now, and is not
-    this run's, was written by another run: the run of a new head, which
-    starts when the head moves. Written over, the recommendation for that
-    head would give way to this stale one, so nothing is written, and the log
-    names those asked. This run's own, where it is up, is written over.
+    again first. One whose text is none of those listed before and none of
+    this run's was written by another run: the run of a new head, which starts
+    when the head moves. Written over, the recommendation for that head would
+    give way to this stale one, so nothing is written, and the log names
+    those asked. A comment new since with the text of one listed before is a
+    copy of it that shows late — the answer to the try that wrote it went
+    astray, and the try after wrote the same — and has its record: written
+    over, as this run's own is where it is up.
     """
-    if outcome.dry_run or not (outcome.requested or outcome.unconfirmed or outcome.reviewed_unsure):
+    if outcome.dry_run or not (outcome.requested or outcome.unconfirmed or outcome.reviewed_unsure or outcome.seen):
         return code
     body = _render_stopped(outcome, ident, what)
     print(f"--- comment ---\n{body}\n---------------")
@@ -521,8 +559,8 @@ def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, iden
     except GhError:
         _name_the_asked(outcome, record)
         raise
-    listed = {(c.id, c.body) for c in earlier}
-    if any((c.id, c.body) not in listed and not (ours and c.body == ours) for c in now):
+    known = {c.body for c in earlier} | set(ours)
+    if any(c.body not in known for c in now):
         print("note: a comment of this action was written by another run since this run listed them: the comment "
               "that says this run stopped is not written over it", file=sys.stderr)
         _name_the_asked(outcome, record)
@@ -1048,16 +1086,15 @@ def _request_reviewers(
     """
     on_list = set(listed)
     out = Requests(enabled=enabled, dry_run=dry_run, budget=budget, record=list(asked_before), held=held)
-    waiting = []      # of `unresolved`, those no reading has shown the request of so far
+    waiting = out.waiting      # of `unresolved`, those no reading has shown the request of so far
     for login in unresolved:
         if login in on_list or login in reviewed:
             out.record.append(login)   # it landed after all
+            out.seen.append(login)
         else:
             waiting.append(login)
             print(f"note: an earlier run could not confirm a review request for @{login}; they are neither on the "
                   "pull request's list of requested reviewers nor among its reviewers, so nothing is held for them")
-    if not enabled:
-        return out
 
     def seen_since():
         """Of `waiting`, those a later reading shows on the list or among the
@@ -1070,6 +1107,7 @@ def _request_reviewers(
         for login in [login for login in waiting if login in on_list or login in reviewed]:
             waiting.remove(login)
             out.record.append(login)
+            out.seen.append(login)
             print(f"note: the review request an earlier run could not confirm for @{login} is to be seen on the "
                   "pull request now: their place is held")
             for refusal in [f for f in out.failed if f[0] == login]:
@@ -1082,16 +1120,52 @@ def _request_reviewers(
 
     def confirmed_since():
         """Of the requests this run could not confirm, those a later reading
-        shows on the list: they landed."""
+        shows on the list: they landed. Those it shows among the reviewers
+        instead have reviewed since, which took them off the list had the
+        request landed: not to be added by hand — added, they would be told
+        once more of a pull request they have reviewed — and their place held
+        as one not known to have reached them before they reviewed, as where
+        `_ask` finds a review (`reviewed_unsure`)."""
         for login, reason in [(login, reason) for login, reason in out.unconfirmed if login in on_list]:
             out.unconfirmed.remove((login, reason))
             out.requested.append(login)
             print(f"note: the review request for @{login} that this run could not confirm is to be seen on the pull "
                   "request now: it landed")
+        for login, reason in [(login, reason) for login, reason in out.unconfirmed if login in reviewed]:
+            out.unconfirmed.remove((login, reason))
+            out.reviewed.append(login)
+            out.reviewed_unsure.append(login)
+            print(f"note: @{login}, whose review request this run could not confirm ({reason}), has submitted a "
+                  "review since: their place is held")
 
     def reconcile():
         seen_since()
         confirmed_since()
+
+    def shown(listed=(), reviewers=()):
+        """Takes in what a reading showed — who is on the list of requested
+        reviewers, who has submitted a review — for the next reconciliation.
+        The readings `_ask` makes to tell whether a request landed are readings
+        like the others: a request seen at one is seen."""
+        on_list.update(listed)
+        reviewed.update(reviewers)
+
+    def settle():
+        """Who of the record is not known to have been reached, for the
+        record line: worked out again after every reconciliation that comes
+        once the requests are done."""
+        out.unresolved = [login for login, _ in out.unconfirmed] + out.reviewed_unsure
+
+    def observe(listed=(), reviewers=()):
+        """`shown`, and reconciled at once: for a reading made once the
+        requests are done (`_run`, before the comment is written again)."""
+        shown(listed, reviewers)
+        reconcile()
+        settle()
+
+    out.observe = observe
+    if not enabled:
+        return out
 
     def stop(changed: _Changed) -> None:
         """The run stops: the pull request changed. What the readings showed
@@ -1171,7 +1245,8 @@ def _request_reviewers(
             if was_waiting:
                 waiting.remove(login)
             try:
-                how = _ask(owner, name, pr_number, login, before_again=lambda login=login: before_again(login))
+                how = _ask(owner, name, pr_number, login, before_again=lambda login=login: before_again(login),
+                           shown=shown)
             except _Unsure as e:
                 # May or may not have been carried out: said to be neither. A
                 # comment that called it a failure would be wrong when it
@@ -1242,7 +1317,7 @@ def _request_reviewers(
             raise
         else:
             reconcile()      # for the record the comment keeps
-    out.unresolved = [login for login, _ in out.unconfirmed] + out.reviewed_unsure
+    settle()
     return out
 
 
@@ -1362,7 +1437,8 @@ def _write_once(
     raise AssertionError("unreachable")   # the loop returns or raises on its last attempt
 
 
-def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3, before_again=None) -> str:
+def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3, before_again=None,
+         shown=None) -> str:
     """Request a review from one reviewer, once. Says how it went: "made",
     where GitHub confirmed it; "listed", where the answer did not and GitHub
     lists them as requested; "reviewed", where the answer did not, they are
@@ -1393,23 +1469,31 @@ def _ask(owner: str, name: str, pr_number: int, login: str, attempts: int = 3, b
     taken for reviewed, and not asked again; whether the request reached them
     is not known, and the place is held (`_request_reviewers`). Neither list
     can be read at such a moment, `_Unsure` is raised and nothing further is
-    written in this run.
+    written in this run. What each of these readings shows — the whole list,
+    all who have reviewed — is passed to `shown`, where given: they are
+    readings of the run like the others (`_request_reviewers`).
     """
     endpoint = f"repos/{owner}/{name}/pulls/{pr_number}/requested_reviewers"
 
     def find():
         try:
-            if login in _requested(owner, name, pr_number):
-                return "listed"
+            listed = _requested(owner, name, pr_number)
         except GhError as listing:
             raise _Unsure("it is not known whether the request landed, and the list of requested "
                           f"reviewers could not be read to tell ({_reason(listing)})") from None
+        if shown:
+            shown(listed=listed)
+        if login in listed:
+            return "listed"
         try:
-            return "reviewed" if login in submitted_reviewers(owner, name, pr_number) else None
+            reviewers = submitted_reviewers(owner, name, pr_number)
         except GhError as listing:
             raise _Unsure("it is not known whether the request landed: they are not on the list of requested "
                           "reviewers, and the reviews could not be read to tell whether they submitted one "
                           f"({_reason(listing)})") from None
+        if shown:
+            shown(reviewers=reviewers)
+        return "reviewed" if login in reviewers else None
 
     confirmed, how = _write_once(
         lambda: gh_api(["api", "-X", "POST", endpoint, "-f", f"reviewers[]={login}"], retries=1),
@@ -1588,9 +1672,20 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
     raises `_Changed` where it is no longer as the comment was written for —
     `doing` says at which moment: it is called before a write is sent again
     after a wait (`_write_once`), and before the next comment is written to,
-    or a new one posted, after the one to be edited was found gone."""
+    or a new one posted, after the one to be edited was found gone. It
+    returns the text to write from then on: the reading may show more of the
+    review requests the comment reports on. What is looked for, to tell
+    whether a try landed, is the text sent last."""
+    text = body
+
+    def checked(doing: str) -> None:
+        nonlocal text
+        if (new := check(doing)) != text:
+            text = new
+            Path(path).write_text(text, encoding="utf-8")
+
     def again():
-        check("before its comment was sent again")
+        checked("before its comment was sent again")
         return None
 
     before_again = again if check else None
@@ -1601,7 +1696,7 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
     try:
         for i in range(len(earlier) - 1, -1, -1):
             if gone and check:
-                check("before its comment was written in place of one gone")
+                checked("before its comment was written in place of one gone")
             mine = earlier[i]
             edit = ["api", "-X", "PATCH", f"repos/{owner}/{name}/issues/comments/{mine.id}",
                     "-F", f"body=@{path}"]
@@ -1613,7 +1708,7 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
                     print(f"error: could not list the comments to tell whether the edit of recommendation comment "
                           f"{mine.id} landed", file=sys.stderr)
                     raise                     # `_write_once` raises the failure of the edit instead
-                found = [c.id for c in ours if c.id == mine.id and c.body == body]
+                found = [c.id for c in ours if c.id == mine.id and c.body == text]
                 return found[0] if found else None
 
             try:
@@ -1639,32 +1734,34 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
                 _take_out(owner, name, old.id)
             return
         if gone and check:
-            check("before its comment was written in place of one gone")
+            checked("before its comment was written in place of one gone")
         if earlier:
             print("note: no comment of this action is left on the pull request; posting a new one")
-        _create_comment(owner, name, pr_number, path, body, before_again=before_again)
+        _create_comment(owner, name, pr_number, path, lambda: text, before_again=before_again)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
 
 
-def _create_comment(owner: str, name: str, pr_number: int, path: str, body: str, attempts: int = 3,
+def _create_comment(owner: str, name: str, pr_number: int, path: str, text: Callable[[], str], attempts: int = 3,
                     before_again=None) -> int:
-    """POST the comment from the file at `path`; its id.
+    """POST the comment from the file at `path`; its id. `text()` is what the
+    file holds: `before_again` may change it (`_post_comment`).
 
     A POST is not repeated blind (`_write_once`): after every failure that
     leaves it open whether it landed, the comments are listed again, and one
-    of this action's with exactly this body is taken as the comment of this
-    run. A refusal is an answer: it raises `_Unposted` — known not to be up —
-    where no try before it may have landed; and where one may have, the run
-    fails on that try's failure instead, which claims nothing either way.
-    `before_again` is called before the comment is sent again (`_write_once`).
+    of this action's with exactly the text sent last is taken as the comment
+    of this run. A refusal is an answer: it raises `_Unposted` — known not to
+    be up — where no try before it may have landed; and where one may have,
+    the run fails on that try's failure instead, which claims nothing either
+    way. `before_again` is called before the comment is sent again
+    (`_write_once`).
     """
     post = ["api", "-X", "POST", f"repos/{owner}/{name}/issues/{pr_number}/comments", "-F", f"body=@{path}"]
 
     def landed():
         try:
-            ours = [c.id for c in _our_comments(owner, name, pr_number) if c.body == body]
+            ours = [c.id for c in _our_comments(owner, name, pr_number) if c.body == text()]
         except GhError as listing:
             # Not known whether it landed: sent again, it might be two.
             print(f"error: could not list the comments to tell whether the last try landed "
