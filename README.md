@@ -343,19 +343,22 @@ jobs:
           esac
           [ "$d" -le "$days" ]
           }
-          # A branch name as git allows one (git check-ref-format): no blank, no
-          # control character, none of ~ ^ : ? * [ \, no "..", no "@{", no part
-          # that starts with a dot or ends in ".lock", no slash at either end
-          # nor two in a row, not "@", and not ending in a dot. A name that is
-          # not one is no branch the run was on, nor one to tell from it: told
-          # from the run's by the letter, a name with a blank at its end would
-          # leave the pull request out as one of another branch.
+          # A branch name as git allows one (git check-ref-format): no blank,
+          # none of ~ ^ : ? * [ \, no "..", no "@{", no part that starts with a
+          # dot or ends in ".lock", no slash at either end nor two in a row, not
+          # "@", and not ending in a dot. Nor a control character, which the jq
+          # filters below refuse in every field before this is asked. (The
+          # blank is spelled out: a class such as [:space:] takes in other
+          # characters as well in some locales, which git allows.) A name that
+          # is not one is no branch the run was on, nor one to tell from it:
+          # told from the run's by the letter, a name with a blank at its end
+          # would leave the pull request out as one of another branch.
           ref_ok() {
           case $1 in
-          ''|*[[:space:][:cntrl:]]*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;
+          ''|*' '*|*[~^:?*\\[]*|*..*|*'@{'*|/*|*/|*//*|*.|*.lock|*.lock/*|.*|*/.*|@) return 1 ;;
           esac
           }
-          owner_re='^[A-Za-z0-9-]+$'       # what an account's login is made of
+          owner_re='^[A-Za-z0-9_-]+$'      # what an account's login is made of (_ in those of managed users)
           name_re='^[A-Za-z0-9._-]+$'      # what the name of a repository is made of
           # Each field comes as the API gives it or not at all: a string as it
           # is, a missing one as empty, anything else makes jq fail. Written
@@ -371,7 +374,7 @@ jobs:
             || { echo "::error::could not read what run $RUN_ID was"; exit 1; }
           IFS=$sep read -r run_sha branch head_repo created <<< "$run" || true
           if [[ "$run_sha" != "$HEAD_SHA" ]] || ! ref_ok "$branch" \
-            || [[ ! "$head_repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] \
+            || [[ ! "$head_repo" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9._-]+$ ]] \
             || [[ ! "$created" =~ $time_re ]] || ! in_calendar "$created"; then
           # The repository of the head has to be an owner and a name, and
           # nothing more: the listing below is asked for by that owner.
@@ -734,10 +737,14 @@ and `workflow-example-workflow-run.yml`. What keeps the second one safe:
   listing that fails — a page of it included —, a page that is not a list, and
   a line of the answer that is not as expected. Every line is checked before
   anything is made of it: a number, `open` or `closed`, `yes` or `no`, a commit
-  SHA, a branch, times in one form, and a repository named by an owner and a
-  name or not named at all; and each field has to be a string or absent, as
-  the API gives it — written out instead, a number or an object would pass
-  for a name. Each time has to be one there is, as well: the month, the day,
+  SHA, a branch name as git allows one, times in one form, a closing time no
+  earlier than the opening, and a repository named by an owner and a name, each
+  of the characters they are made of, or not named at all; and each field has
+  to be a string or absent, as the API gives it — written out instead, a number
+  or an object would pass for a name — with no control character in it, which
+  would end a line or pass for the separator between fields. A branch name
+  with a blank at its end, taken as it came, would put a PR on another branch
+  than the run's, and leave it out. Each time has to be one there is, as well: the month, the day,
   and the hour, the minute and the second each within its range. Times are
   told apart digit by digit, so a time that is no time would pass for one
   later than every other — a PR opened at it for one opened after every run —
@@ -861,11 +868,11 @@ What this form does not cover:
   which a run of its own comes for as well — for its opening, or for the push
   of that commit — and the two recommend the same: one comment, edited in
   place, and nobody asked twice. The rule above is not made stricter for it.
-  In the replay, every closed PR was taken for one that started a run, with
-  the commit that each other PR on its branch has now — one per case, where
-  that is another commit than its own now — and the run made 1, 5 or 60
-  seconds after it was closed: another PR was written to in none of the 3,060
-  cases; with the run made an hour after it, in 5 of 1,020, two pairs of PRs.
+  In the replay, every closed PR was taken for one that started a run at the
+  commit another PR on its branch has now — for each such PR whose commit is
+  not its own now — with the run made 1, 5 or 60 seconds after it was closed,
+  and the listing read at the four moments above: another PR was written to
+  in none of the 3,060 cases; with the run made an hour after it, in 5 of 1,020, two pairs of PRs.
   Counting every closed PR as a rival would rule those out, at the cost of
   the recommendations above. The second is a listing that comes back short.
   One way it does is known: a PR whose fork is gone is not on it. So the PR
@@ -1131,11 +1138,11 @@ event ("Inputs").
   of the five it changed. A reading that comes to
   nothing — no files, or nobody to recommend — does not end the run there: the PR
   is read again in the same way, and a new head is read and scored. A list of
-  the files shorter than GitHub's count of them — empty, or not; the count as
-  of either reading, before the list or after it, for one made while GitHub
-  was still working the diff out may say 0 — is not the list of the PR's
-  files, and is read again the same way, short of the most GitHub lists
-  (3000, its documentation says). Empty at the fifth reading as well, the job
+  the files shorter than GitHub's count of them — empty, or not; the count is
+  the larger of the two readings of the PR, before the list and after it, for
+  one made while GitHub was still working the diff out may say 0 — is not the
+  list of the PR's files, and is read again the same way, short of the most
+  GitHub lists (3000, its documentation says). Empty at the fifth reading as well, the job
   fails (exit 1), nothing written. Short of the count at the fifth, the files
   listed are scored, and the comment says how many of how many they are, as it
   does for a PR with more files than GitHub lists. A push in

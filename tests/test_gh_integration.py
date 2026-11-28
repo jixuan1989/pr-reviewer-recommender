@@ -1014,7 +1014,9 @@ def test_action_does_not_ask_twice_when_the_answer_to_a_review_request_was_lost(
     the person would be asked — and told — once more; so the list of requested
     reviewers is read first, and the person is on it. GitHub lists a login as
     its owner spells it, whatever case it was asked in: compared as spelled,
-    the person would not be found and asked again."""
+    the person would not be found there, and the request would be tried again
+    after a wait — kept from it only by the reading of the pull request before
+    the try again. Found at once, there is no wait and no such reading."""
     scenario.drop_answer = "requested_reviewers"
     scenario.requested_as = {"alice": "Alice", "bobhu": "BobHu", "carol": "Carol"}
     assert action.main() == 0
@@ -1023,8 +1025,10 @@ def test_action_does_not_ask_twice_when_the_answer_to_a_review_request_was_lost(
     assert scenario.pull["requested_reviewers"] == ORDER
     assert REQUESTED in scenario.comments[0]["body"]
     assert scenario.comments[0]["body"].endswith("\n" + record("alice", "bobhu", "carol"))
-    assert ("note: the answer to the review request for @alice did not confirm it; GitHub lists them as requested"
-            in capsys.readouterr().out)
+    out = capsys.readouterr().out
+    assert "note: the answer to the review request for @alice did not confirm it; GitHub lists them as requested" in out
+    assert "was not to be found as soon as" not in out
+    assert _pull_reads(scenario) == 5        # at the start, after the files, before two requests and the comment
 
 
 def test_action_asks_again_when_a_review_request_did_not_land(scenario, monkeypatch):
@@ -3049,6 +3053,24 @@ def test_action_reads_the_files_again_when_github_counts_them_only_at_the_readin
     assert (f"note: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back empty: "
             "reading it again") in out
     assert "no changed files" not in out
+
+
+def test_action_reads_the_files_again_when_github_counts_fewer_at_the_reading_after_the_list(scenario, capsys):
+    """GitHub counted 150 files at the reading before the list and counts 149
+    at the reading after it, and the list has 149. Which count was right is
+    not known — the larger of the two counts — so the list is read once more;
+    the counts agree then, and the 149 are scored, with nothing said in the
+    comment of a shortfall."""
+    scenario.pull_files = scenario.pull_files[:149]
+    readings = itertools.count(1)
+    scenario.on_pr = lambda: next(readings) == 2 and scenario.pull.update(changed_files=149)
+    assert action.main() == 0
+    assert _readings_before_the_writes(scenario) == 3
+    body = scenario.comments[0]["body"]
+    assert REQUESTED in body and "Made on" not in body
+    out = capsys.readouterr().out
+    assert out.count(f"note: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back with 149: "
+                     "reading it again") == 1
 
 
 def test_action_says_how_often_the_pull_request_changed_and_how_often_its_list_fell_short(scenario, capsys):
