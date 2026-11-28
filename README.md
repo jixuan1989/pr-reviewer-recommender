@@ -1004,12 +1004,21 @@ event ("Inputs").
   place, the comment that says the run stopped is, and the log says whether
   the try before may have landed all the same. That reading counts as the
   others do, with who has submitted a review read first while an earlier
-  run's request is not seen: a request it shows is taken in, and the comment,
-  and the comment that says the run stopped, are written as it shows them.
-  What is looked for after a try is then the text sent last; the try before
-  may have landed unseen with the text before, and shows as a copy of the
-  comment of the run, with the record as it was, until a later run that
-  writes edits the newest and takes it out. Should the recommendation of
+  run's request is not seen, or one of the run's own is not confirmed: a
+  request it shows is taken in, and the comment, and the comment that says
+  the run stopped, are written as it shows them. What is looked for after an
+  edit is then the text sent last; after a new comment, the text of any of
+  its tries, the newest where more than one shows. A try that landed may
+  show only to the look after a later one: it is then the comment of the
+  run, and is edited to the text sent last — posted once more, the comment
+  would be up twice. The others, and one that shows to no look of the run,
+  are copies of the comment of the run, with the record as it was, until a
+  later run that writes edits the newest and takes them out. Should
+  GitHub carry out an edit after one sent later — the answer to the first
+  lost, the second sent after the wait — the comment has the text of the
+  first: the run's own requests are on its record all the same, and an
+  earlier run's request that only the reading in between showed is not.
+  Should the recommendation of
   the run show only after the comments were listed for that comment, both are
   up — as for a comment that shows late, above — until a later run that writes
   edits the newest and takes the other out; both end with the record. Where no
@@ -1121,9 +1130,11 @@ event ("Inputs").
   the last reading before the request. The PR is read once more before a
   request that is sent again after a wait, and once more before the comment,
   which reports on the requests: a run that asked for nobody reads nothing
-  more there. Where an earlier run's request is still not to be seen, who has
-  submitted a review is read again first: a review takes the reviewer off the
-  list. Closed, or a draft again, by then: the run ends
+  more there. Where an earlier run's request is still not to be seen, or a
+  request of the run is not confirmed, who has submitted a review is read
+  again first: a review takes the reviewer off the list, and one whose
+  request is not confirmed and who has reviewed since is not to be added by
+  hand. Closed, or a draft again, by then: the run ends
   there, with nothing more requested and no recommendation, and exit 0 — as
   for a PR found closed at the start. At another head, or made to target
   another branch: the same, and exit 1, with a message that says what
@@ -1148,8 +1159,14 @@ event ("Inputs").
   none this run wrote — is not written over: the log names those asked
   instead. One new since with the text of one listed then is a copy of it that
   shows late, with its record, and is written over, with or without the
-  `concurrency` block. That is looked at once, before the first try: a try
-  sent again
+  `concurrency` block. A late copy with another text is not told from another
+  run's comment: an earlier run that sent its comment again with what a
+  reading in between showed, and whose try before the last shows only by
+  then, has its copy taken for another run's, and the places of the run that
+  stopped are on no record, as for a run that failed before its comment. The
+  other way round, without the `concurrency` block, another run's comment
+  with the very text of one listed then is taken for a copy, and written over.
+  That is looked at once, before the first try: a try sent again
   after a wait can still write over the other run's comment, and a run of the
   new head that lists the comments before that comment is up and writes after
   it leaves the places of the run that stopped on no record, as for a run that
@@ -1217,8 +1234,10 @@ event ("Inputs").
   is read again in the same way, and a new head is read and scored. A list of
   the files shorter than GitHub's count of them — empty, or not; the count is
   the larger of the two readings of the PR, before the list and after it, for
-  one made while GitHub was still working the diff out may say 0 — is not the
-  list of the PR's files, and is read again the same way, short of the most
+  one made while GitHub was still working the diff out may say 0, and where
+  both say 0, the count an earlier reading gave for the same head and the same
+  tip of the branch, which 0 does not undo — is not the list of the PR's
+  files, and is read again the same way, short of the most
   GitHub lists (3000, its documentation says). Empty at the fifth reading as well, the job
   fails (exit 1), nothing written. Short of the count at the fifth, the files
   listed are scored, and the comment says how many of how many they are, as it
@@ -1598,8 +1617,12 @@ Not run on GitHub so far:
   an answer gone astray show of other requests; a request of the run that
   could not be confirmed taken as reviewed once a later reading shows a
   review; the comment of a stopped run posted for an earlier request seen
-  where no request of the run holds a place; and a late copy of an earlier
-  comment written over by that comment.
+  where no request of the run holds a place; a late copy of an earlier
+  comment written over by that comment; a count of 0 for the files of a diff
+  that GitHub gave a count for before; who has submitted a review read before
+  the comment, and before it is sent again, while a request of the run is not
+  confirmed; and a try of a new comment that shows only to the look after a
+  later one, edited to the text sent last.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by

@@ -2318,7 +2318,6 @@ def test_action_does_not_ask_again_one_who_reviews_while_the_action_waits_to_ask
     assert REVIEWED_SINCE in out and "taken as done" not in out     # a review is not a request "taken as done"
 
 
-
 @pytest.mark.parametrize("nth", [1, 3])
 def test_action_takes_one_whom_the_look_right_after_a_try_finds_reviewed_as_reviewed_at_once(
         scenario, monkeypatch, capsys, nth):
@@ -2351,6 +2350,7 @@ def test_action_takes_one_whom_the_look_right_after_a_try_finds_reviewed_as_revi
     assert "Reviews requested from @BobHu and @carol. Already reviewed: @alice." in body
     assert body.endswith("\n" + record("bobhu", "carol", unconfirmed=["alice"]))
     assert REVIEWED_SINCE in capsys.readouterr().out
+
 
 def test_action_keeps_the_place_of_one_who_reviewed_before_the_request_could_be_found_on_a_later_run(scenario):
     """A second run on the pull request of the test before, after a push: alice
@@ -3124,6 +3124,56 @@ def test_action_reads_the_files_again_when_github_counts_fewer_at_the_reading_af
     out = capsys.readouterr().out
     assert out.count(f"note: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back with 149: "
                      "reading it again") == 1
+
+
+@pytest.mark.parametrize("listed_at, code", [
+    pytest.param(3, 0, id="listed-at-the-third-reading"),
+    pytest.param(None, 1, id="never-listed"),
+])
+def test_action_does_not_let_a_count_of_none_undo_the_count_given_before_for_the_same_diff(
+        scenario, capsys, listed_at, code):
+    """GitHub counts 150 changed files at the first reading of the pull
+    request and none at the readings after it — the head, and the tip of the
+    branch, as they were — and lists none of them. A count of 0 is what a
+    reading made while GitHub was still working the diff out may say: it does
+    not undo the 150 given before for the same diff, and the run does not end
+    on "no changed files". The files are read again: listed at the third
+    reading, they are scored; never listed, the run fails, as where the count
+    stays."""
+    readings = itertools.count(1)
+    scenario.on_pr = lambda: next(readings) == 2 and scenario.pull.update(changed_files=0)
+    _lists_no_files(scenario, lambda n: listed_at is None or n < listed_at)
+    assert action.main() == code
+    out, err = capsys.readouterr()
+    assert "no changed files" not in out
+    if code:
+        assert _no_writes(scenario) == [] and scenario.comments == []
+        assert len(scenario.calls("GET", "/files")) == action.READS
+        assert (f"error: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back empty on 5 "
+                "of 5 readings; nothing was written") in err
+    else:
+        body = scenario.comments[0]["body"]
+        assert REQUESTED in body and "Made on" not in body
+        assert out.count(f"note: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back "
+                         "empty: reading it again") == 2
+
+
+def test_action_takes_no_count_over_from_a_head_that_is_gone(scenario, capsys):
+    """GitHub counts 150 files at the first reading; while they are read, the
+    pull request is pushed to a head that changes none — GitHub counts none,
+    and lists none. The count of the head before is not the new head's: the
+    run ends on "no changed files", with nothing written."""
+    def push():
+        scenario.pull.update(head_sha="f" * 40, changed_files=0)
+        scenario.pull_files = []
+        scenario.on_files = None
+
+    scenario.on_files = push
+    assert action.main() == 0
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    out = capsys.readouterr().out
+    assert "got a new head while it was being read" in out
+    assert f"PR #{NUMBER}: no changed files, nothing to recommend" in out
 
 
 def test_action_says_how_often_the_pull_request_changed_and_how_often_its_list_fell_short(scenario, capsys):
@@ -4311,7 +4361,6 @@ def test_action_takes_a_request_it_could_not_confirm_as_made_once_the_list_shows
             "now: it landed") in capsys.readouterr().out
 
 
-
 @pytest.mark.parametrize("stop", [
     pytest.param(False, id="before-the-next-request"),
     pytest.param(True, id="by-the-reading-that-stops-the-run"),
@@ -4372,11 +4421,45 @@ def test_action_reads_who_has_reviewed_before_the_comment_while_an_earlier_reque
 
 
 def test_action_does_not_read_the_reviews_again_before_the_comment_when_no_earlier_request_waits(scenario):
-    """Nothing of an earlier run is unconfirmed: the reviews are read as before,
-    once after the files and once before each request but the first, and not
-    before the comment."""
+    """Nothing of an earlier run is unconfirmed, and nothing of this one: the
+    reviews are read as before, once after the files and once before each
+    request but the first, and not before the comment."""
     assert action.main() == 0
     assert len(_at(scenario, "/reviews")) == 3
+
+
+def test_action_reads_who_has_reviewed_before_the_comment_while_a_request_of_its_own_is_not_confirmed(
+        scenario, monkeypatch, capsys):
+    """No request of an earlier run is waiting. None of the three tries for
+    carol, the last to be asked, is carried out or answered: not known to have
+    landed. carol submits a review after the look that follows the last try.
+    The reading before the comment reads who has submitted a review first — a
+    request of this run is not confirmed — and the comment says carol has
+    reviewed: not to be added by hand, their place held. Without that reading,
+    the comment would have carol added by hand, to be told once more of a pull
+    request they have reviewed."""
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.reject_reviewers = {"carol": 502}                   # every try for carol: not carried out
+    since_the_last_try = []
+
+    def reviews():
+        # After carol's third try: the look that follows it, then the reading
+        # before the comment.
+        if len(scenario.calls("POST", "requested_reviewers")) == 5:
+            since_the_last_try.append(1)
+            if len(since_the_last_try) == 2:
+                scenario.reviews.append({"user": {"login": "carol"}, "state": "COMMENTED"})
+
+    scenario.on_reviews = reviews
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu", "carol", "carol", "carol"]
+    body = scenario.comments[0]["body"]
+    assert "Reviews requested from @alice and @BobHu. Already reviewed: @carol." in body
+    assert "It is not known" not in body and "add @carol" not in body
+    assert body.endswith("\n" + record("alice", "bobhu", unconfirmed=["carol"]))
+    out = capsys.readouterr().out
+    assert "note: @carol, whose review request this run could not confirm (" in out
+    assert "), has submitted a review since: their place is held" in out
 
 
 @pytest.mark.parametrize("changed, what, code", [
@@ -4693,6 +4776,61 @@ def test_action_counts_a_review_given_in_the_wait_before_a_request_is_sent_again
             "now: their place is held") in capsys.readouterr().out
 
 
+def test_action_counts_a_review_given_after_the_look_that_follows_the_wait_before_a_request_is_sent_again(
+        scenario, monkeypatch):
+    """As above, with yan's review submitted after the look that follows the
+    wait — which read the reviews too — and by the reading before the try
+    again. Who has submitted a review is read there once more, first, while an
+    earlier request is not seen: yan's place is held, the places are full,
+    and bobhu's request is not sent again."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.comments = [_old(unconfirmed=["yan"])]
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    _after_the_first_request(scenario, lambda: scenario.fail_queue.append(("requested_reviewers", 502, 1)))
+    since_the_try = []
+
+    def reviews():
+        # After bobhu's first try: the look that follows it, the look after the
+        # wait, and the reading before the try again.
+        if len(scenario.calls("POST", "requested_reviewers")) == 2:
+            since_the_try.append(1)
+            if len(since_the_try) == 3:
+                scenario.reviews.append({"user": {"login": "yan"}, "state": "APPROVED"})
+
+    scenario.on_reviews = reviews
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu"]
+    assert scenario.comments[0]["body"].endswith("\n" + record("alice", "yan", unconfirmed=["bobhu"]))
+
+
+def test_action_counts_what_the_reading_before_a_try_again_shows_on_the_list_after_the_looks(scenario, monkeypatch):
+    """top-n 2. An earlier run asked yan and could not confirm it; at the start
+    of this run yan is on neither list. alice is asked; the answer to the first
+    try for bobhu is lost. yan's request shows on the pull request after the
+    looks that follow the try and the wait — which read the list of requested
+    reviewers — and by the reading of the pull request before the try again:
+    what that reading shows of the list counts as well. alice and yan take the
+    two places, and bobhu's request is not sent again."""
+    monkeypatch.setenv("TOP_N", "2")
+    scenario.comments = [_old(unconfirmed=["yan"])]
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    _after_the_first_request(scenario, lambda: scenario.fail_queue.append(("requested_reviewers", 502, 1)))
+    since_the_try = []
+
+    def reading():
+        # The first reading of the pull request after bobhu's first try is the
+        # one before the try again: the looks read the list on its own.
+        if len(scenario.calls("POST", "requested_reviewers")) == 2:
+            since_the_try.append(1)
+            if len(since_the_try) == 1:
+                scenario.pull["requested_reviewers"].append("yan")
+
+    scenario.on_pr = reading
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu"]
+    assert scenario.comments[0]["body"].endswith("\n" + record("alice", "yan", unconfirmed=["bobhu"]))
+
+
 @pytest.mark.parametrize("by_the_other", [
     pytest.param("edited", id="the-comment-edited"),
     pytest.param("posted", id="a-comment-posted"),
@@ -4974,7 +5112,6 @@ def test_action_writes_its_comment_again_with_what_the_reading_before_it_shows_o
             "than the comment did: it is written as that reading shows them") in capsys.readouterr().out
 
 
-
 def test_action_posts_once_with_what_the_reading_before_its_try_again_shows_where_the_first_try_landed_unseen(
         scenario, monkeypatch):
     """An earlier run asked yan and could not confirm it; its comment is gone
@@ -5012,6 +5149,124 @@ def test_action_posts_once_with_what_the_reading_before_its_try_again_shows_wher
     assert [c["body"] for c in scenario.comments] == posted          # both up, the newer with the record seen last
 
 
+def _first_try_shows_after_the_second(scenario, monkeypatch, second_carried_out=False) -> list:
+    """The case of the test below: the comment of an earlier run that could not
+    confirm its request for yan is gone by the time it is edited (404); the
+    first POST of this run's comment is carried out and its answer lost, and
+    it shows to no look before the second try; yan is on the list by the
+    reading before that try, which is not carried out and is answered 502 —
+    or, `second_carried_out`, is carried out and its answer lost. The
+    listings of the comments, one entry each."""
+    scenario.comments = [_old(unconfirmed=["yan"])]
+    real_route = scenario.route
+
+    def route(method, path, body):
+        if method == "PATCH" and not scenario.calls("PATCH")[1:]:
+            scenario.comments.clear()                                 # gone by the time it is edited
+        return real_route(method, path, body)
+
+    scenario.route = route
+    waits = []
+
+    def wait(seconds):
+        waits.append(1)
+        _yan_is_listed(scenario)
+        if len(waits) == 1 and second_carried_out:
+            scenario.drop_answer = f"/issues/{NUMBER}/comments"                              # the try again
+        elif len(waits) == 1:
+            scenario.fail_queue.append((f"POST /{SLUG}/issues/{NUMBER}/comments", 502, 1))   # the try again
+
+    monkeypatch.setattr(action.time, "sleep", wait)
+    scenario.drop_answer = f"/issues/{NUMBER}/comments"              # the first: carried out, no answer
+    real, listings = action._our_comments, []
+
+    def ours(*args):
+        # The second and third listings are the looks after the first try: it
+        # does not show to them.
+        listings.append(1)
+        return [c for c in real(*args) if c.id != 100] if len(listings) in (2, 3) else real(*args)
+
+    monkeypatch.setattr(action, "_our_comments", ours)
+    return listings
+
+
+def test_action_edits_to_the_text_sent_last_the_comment_of_a_try_before_it_that_shows_late(
+        scenario, monkeypatch, capsys):
+    """An earlier run asked yan and could not confirm it; its comment is gone
+    by the time this run edits it, and this run posts one in its place. GitHub
+    carries the POST out and the answer is lost, and the comment shows neither
+    at once nor after the wait. yan is on the list by the reading before the
+    try again, and the comment is sent again with yan's place on its record;
+    that try is not carried out, and is answered 502. The look after it finds
+    the comment of the first try: it is this run's, and up — posted once more,
+    the comment would be up twice. It is edited to the text sent last, which
+    keeps yan's place."""
+    listings = _first_try_shows_after_the_second(scenario, monkeypatch)
+    assert action.main() == 0
+    posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
+    assert len(posted) == 2 and posted[0].endswith("\n" + record(*ORDER))
+    assert posted[1].endswith("\n" + record(*ORDER, "yan"))
+    assert [path for path, _ in scenario.calls("PATCH")] == [f"/{SLUG}/issues/comments/55",
+                                                             f"/{SLUG}/issues/comments/100"]
+    assert [c["body"] for c in scenario.comments] == [posted[1]] and len(listings) == 4
+    out = capsys.readouterr().out
+    assert ("note: recommendation comment 100 is up with the text of a try before the last: it is edited to the "
+            "text sent last") in out
+    assert "updated recommendation comment 100 in place\n" in out
+
+
+def test_action_takes_the_newest_of_its_tries_that_show_for_its_comment(scenario, monkeypatch, capsys):
+    """As above, with the try again carried out as well, and its answer lost:
+    the look after it finds both. The newest, with the text sent last, is the
+    comment of the run, and nothing is edited; the first is a copy of it, up
+    until a later run that writes edits the newest and takes the other out."""
+    _first_try_shows_after_the_second(scenario, monkeypatch, second_carried_out=True)
+    assert action.main() == 0
+    posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
+    assert len(posted) == 2 and [c["body"] for c in scenario.comments] == posted
+    assert [path for path, _ in scenario.calls("PATCH")] == [f"/{SLUG}/issues/comments/55"]
+    assert "posted recommendation comment 101 (the answer to the request did not confirm it)" \
+        in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", [
+    pytest.param(404, id="gone"),
+    pytest.param(403, id="refused"),
+])
+def test_action_fails_saying_its_comment_may_be_up_where_the_edit_to_the_text_sent_last_fails(
+        scenario, monkeypatch, capsys, status):
+    """As above, and the edit of the comment of the first try to the text sent
+    last fails: the comment is gone, or the edit is refused. A comment of this
+    run may be up all the same — that one, where the edit was refused; the
+    second try, whose answer did not say it was not carried out — and the run
+    fails, saying so of the requests."""
+    _first_try_shows_after_the_second(scenario, monkeypatch)
+    if status == 404:
+        real_route = scenario.route
+
+        def route(method, path, body):
+            if method == "PATCH" and path.endswith("/issues/comments/100"):
+                scenario.comments.clear()                             # gone by the time it is edited
+            return real_route(method, path, body)
+
+        scenario.route = route
+    else:
+        scenario.fail_queue.append((f"PATCH /{SLUG}/issues/comments/100", status, 1))
+    assert action.main() == 1
+    assert len(scenario.calls("POST", f"/issues/{NUMBER}/comments")) == 2 and len(scenario.calls("PATCH")) == 2
+    out, err = capsys.readouterr()
+    assert ("note: reviews were requested on this run from @alice, @bobhu and @carol; " + action._MAYBE_ON_RECORD
+            + ", and the next run finds them on the pull request's list of requested reviewers") in err
+    assert "recommendation comment 100 is gone since it was listed" not in out
+    assert "posted recommendation comment 100" in out
+    if status == 404:
+        # Not said to be the token's doing: the comment was taken down.
+        assert ("recommendation comment 100, posted on this run, is gone since it was found up (" in err
+                and "hint:" not in err)
+    else:
+        assert "hint: the token was not allowed to do this" in err
+
+
 def test_action_looks_for_the_edit_with_the_text_sent_last_where_its_answer_went_astray(scenario, monkeypatch, capsys):
     """As the first case above, the edit sent again carried out and its answer
     lost: the comment looked for is the one with the text sent last, which has
@@ -5045,7 +5300,6 @@ def test_action_keeps_on_the_record_of_a_stopped_run_what_the_reading_before_its
         _stopped("was closed", "`alice`, `BobHu` and `carol`", *ORDER, "yan")]
 
 
-
 def test_action_writes_its_comment_again_with_a_request_of_its_own_that_the_reading_before_it_shows_landed(
         scenario, monkeypatch, capsys):
     """None of the three tries for bobhu is carried out or answered: not known
@@ -5074,6 +5328,36 @@ def test_action_writes_its_comment_again_with_a_request_of_its_own_that_the_read
     assert ("note: the review request for @bobhu that this run could not confirm is to be seen on the pull request "
             "now: it landed") in capsys.readouterr().out
 
+
+def test_action_writes_its_comment_again_as_reviewed_for_one_it_could_not_confirm_who_reviews_in_the_wait(
+        scenario, monkeypatch):
+    """No request of an earlier run is waiting. None of the three tries for
+    carol is carried out or answered: not known to have landed. The POST of
+    the comment is not carried out, and its answer is lost; in the wait, carol
+    submits a review. The reading before the comment is sent again reads who
+    has submitted a review first — a request of this run is not confirmed —
+    and the comment sent again says carol has reviewed: not to be added by
+    hand. The record holds carol's place either way, and the comment up is the
+    one sent last: nothing is edited."""
+    scenario.reject_reviewers = {"carol": 502}                   # every try for carol: not carried out
+    scenario.fail_queue.append((f"POST /{SLUG}/issues/{NUMBER}/comments", 502, 1))
+    done = []
+
+    def wait(seconds):
+        if scenario.calls("POST", f"/issues/{NUMBER}/comments") and not done:
+            done.append(1)
+            scenario.reviews.append({"user": {"login": "carol"}, "state": "COMMENTED"})
+
+    monkeypatch.setattr(action.time, "sleep", wait)
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu", "carol", "carol", "carol"]
+    sent = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
+    assert len(sent) == 2 and "add @carol in the Reviewers box" in sent[0]
+    assert [c["body"] for c in scenario.comments] == [sent[1]]
+    assert "Reviews requested from @alice and @BobHu. Already reviewed: @carol." in sent[1]
+    assert "It is not known" not in sent[1] and "add @carol" not in sent[1]
+    assert all(text.endswith("\n" + record("alice", "bobhu", unconfirmed=["carol"])) for text in sent)
+    assert scenario.calls("PATCH") == []
 
 
 def test_action_writes_the_record_over_a_text_of_its_own_sent_after_the_first_when_it_shows(
@@ -5142,6 +5426,7 @@ def test_action_that_asks_nobody_writes_its_comment_again_with_what_the_reading_
     assert len(sent) == 2 and sent[0].endswith("\n" + record())
     assert [c["body"] for c in scenario.comments] == [sent[1]] and sent[1].endswith("\n" + record("yan"))
 
+
 def test_action_posts_in_place_of_a_comment_gone_what_the_reading_before_shows_of_an_earlier_request(scenario):
     """The comment of the earlier run that could not confirm its request for
     yan is gone by the time it is edited (404). Before a new one is posted, the
@@ -5209,7 +5494,6 @@ def test_action_writes_the_comment_of_a_stopped_run_over_a_late_copy_of_an_earli
     assert [(c["id"], c["body"]) for c in scenario.comments] == [
         (56, _stopped("was closed", "`alice`", "zed", "alice"))]
     assert "written by another run" not in capsys.readouterr().err
-
 
 
 def test_action_takes_a_request_it_could_not_confirm_as_reviewed_once_the_look_after_a_lost_answer_shows_a_review(
