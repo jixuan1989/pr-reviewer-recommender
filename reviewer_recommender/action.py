@@ -669,8 +669,9 @@ def _pr_fields(node: dict, args: list[str], owner: str, name: str, pr_number: in
     base, branch = of(node, "baseRef"), f"the branch pull request {pr_number} targets"
     if state != "open":
         # Of the branch of a closed one nothing is needed: its tip is not compared.
-        # Its branch gone since — the usual way of a merged one — GitHub says
-        # nothing of it, not even its name.
+        # Its branch may be gone since — a pull request made into a branch that
+        # was deleted afterwards — and GitHub then says nothing of it, not even
+        # its name. Where the branch is there still, the name is read and unused.
         base_ref, tip = given(base, "name", branch).strip(), ""
     elif base is None:
         # GitHub answers nothing of a branch that is not to be read with this

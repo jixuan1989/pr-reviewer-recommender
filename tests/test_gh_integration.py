@@ -1908,25 +1908,34 @@ def test_action_does_not_request_who_has_reviewed_already(scenario):
     assert body.endswith("\n" + record())
 
 
-def test_action_does_not_request_who_reviews_while_the_files_are_read(scenario):
-    """BobHu was requested by hand. He submits a review while the files of the
-    pull request are read, and GitHub takes him off the list of requested
-    reviewers as soon as he does: the list, read again before the first write,
-    no longer says he was asked. Who has reviewed is read there, after the
-    files: read before them, he would be asked for the review he just gave."""
-    scenario.pull["requested_reviewers"] = ["BobHu"]
+@pytest.mark.parametrize("who, shown, said, asked", [
+    pytest.param("alice", "alice", "@BobHu and @carol", ["bobhu", "carol"]),
+    pytest.param("BobHu", "BobHu", "@alice and @carol", ["alice", "carol"]),
+    pytest.param("carol", "carol", "@alice and @BobHu", ["alice", "bobhu"]),
+])
+@pytest.mark.parametrize("by_hand", [True, False], ids=["requested-by-hand", "nobody-requested"])
+def test_action_does_not_request_who_reviews_while_the_files_are_read(scenario, who, shown, said, asked, by_hand):
+    """One of the three submits a review while the files of the pull request are
+    read, and GitHub takes them off the list of requested reviewers as soon as
+    they do: the list, read again before a request that follows, no longer says
+    they were asked. Who has reviewed is read after the files and before the
+    first request. Read before the files instead, the one asked first would be
+    asked for the review just given — nothing is read again before a first
+    request — and, put on the list by hand, said to be on it still. Each of the
+    three, requested by hand and not."""
+    scenario.pull["requested_reviewers"] = [who] if by_hand else []
 
     def reviews():
-        if "BobHu" in scenario.pull["requested_reviewers"]:
-            scenario.pull["requested_reviewers"].remove("BobHu")
-            scenario.reviews = [{"user": {"login": "BobHu"}, "state": "APPROVED"}]
+        if who in scenario.pull["requested_reviewers"]:
+            scenario.pull["requested_reviewers"].remove(who)
+        scenario.reviews = [{"user": {"login": who}, "state": "APPROVED"}]
 
     scenario.on_files = reviews
     assert action.main() == 0
-    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ["alice", "carol"]
+    assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == asked
     body = scenario.comments[0]["body"]
-    assert "Already reviewed: @BobHu." in body and "Reviews requested from @alice and @carol." in body
-    assert body.endswith("\n" + record("alice", "carol"))
+    assert f"Already reviewed: @{shown}." in body and f"Reviews requested from {said}." in body
+    assert body.endswith("\n" + record(*asked))
 
 
 def test_action_asks_nobody_twice_over_runs_even_when_the_request_is_gone(scenario):
@@ -2842,6 +2851,29 @@ def test_action_says_on_how_many_readings_the_files_came_back_empty_when_the_pul
     assert out.count("came back empty: reading it again") == 2          # the third empty reading is the last: said in the error
     assert (f"error: PR #{NUMBER}: GitHub counts 150 changed files, and its list of them came back empty on 3 of 5 "
             "readings; nothing was written") in err
+
+
+def test_action_fails_saying_the_pull_request_changed_when_no_list_ever_comes_and_it_keeps_changing(
+        scenario, capsys):
+    """Empty under every reading, and pushed to in between as well: the run
+    fails saying that the pull request changed five times while it was read, as
+    no run is sure to come for the last change; not how many lists came back
+    empty."""
+    pushes = itertools.count(1)
+
+    def pushed_and_empty(n):
+        scenario.pull.update(head_sha=f"{next(pushes):012x}{'0' * 28}")
+        return True
+
+    _lists_no_files(scenario, pushed_and_empty)
+    assert action.main() == 1
+    assert _no_writes(scenario) == [] and scenario.comments == []
+    assert len(scenario.calls("GET", "/files")) == action.READS and _pull_reads(scenario) == 1 + action.READS
+    out, err = capsys.readouterr()
+    assert out.count("got a new head while it was being read") == action.READS - 1
+    assert "came back empty" not in out and "history:" not in out
+    assert (f"error: PR #{NUMBER}: its head or its base changed 5 times while it was being read; nothing was "
+            "written, and no run is sure to come for the last change") in err
 
 
 @pytest.mark.parametrize("nothing, came_to", NOTHING)
