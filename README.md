@@ -1529,11 +1529,13 @@ after the listener's as before. The signal ran 18 times, the listener 18 times
 
 - The lookup named the PR 10 times. It said `several` 6 times: for two open PRs
   with one head, three times; for three, one of them closed before the run on
-  that head and one opened and closed after the run was made, once; and for a
-  PR opened at the head of an open one after the run was made, twice, in its
-  own run and in the earlier run made again. It said `none` once, for a head
-  that a second push had replaced, and `closed` once. The second job ran where
-  the PR was named, and was skipped the other 8 times.
+  that head and one opened three seconds before the run was made and closed
+  after it, once; and twice once a PR was opened at the head of an open one: in
+  its own run, and in an earlier run of that head made again after it was
+  opened, where it is a rival. It met no PR whose head repository is not named,
+  and no PR listed twice. It said `none` once, for a head that a second push had
+  replaced, and `closed` once. The second job ran where the PR was named, and
+  was skipped the other 8 times.
 - The action ran on `workflow_run` 10 times, each time with the number the
   lookup found and the default branch checked out. It printed a recommendation
   5 times, 2 of them with the line that names the branch it read; it found a
@@ -1544,7 +1546,9 @@ after the listener's as before. The signal ran 18 times, the listener 18 times
 - The `pull_request_target` example ran the action 4 times, each time with the
   base commit of the PR checked out, a conflicting PR among them: 3
   recommendations, and the PR that changes no file. It skipped 2 drafts.
-- The write check passed its 12 checks on each of the 10 runs.
+- The write check passed its 12 checks on each of the 10 runs. Each of the 8
+  comments printed, 5 by the listener and 3 by the `pull_request_target`
+  example, had before its record the line that names its run, attempt 1.
 
 The PR that changes no file is the one opened, closed and opened again on a
 branch that is the base and an empty commit; marked ready, it was to show a
@@ -1653,13 +1657,13 @@ comment's body comes back from GitHub byte for byte, the `<!-- … -->` line
 included.
 
 **What the job of the lookup needs**, in another probe run (2026-11-26, run
-45841886368). A job with `actions: read` and `pull-requests: read`, and
-nothing more, read the run by its number and searched the PRs by the head
-commit. That is what `find` asks for: it has no `contents: read` and checks
-nothing out. The listing `find` makes now — the PRs of the repository whose
-head is a branch of a given owner, open and closed alike — is another call, of
-the REST API and not of the search, with a rate limit of its own; it was
-tried on a laptop only.
+45841886368). A job with `actions: read` and `pull-requests: read`, and nothing
+more, read the run by its number and searched the PRs by the head commit. That
+is what `find` asks for: it has no `contents: read` and checks nothing out. The
+listing `find` makes now — the PRs of the repository whose head is a branch of a
+given owner, open and closed alike — is another call, of the REST API and not of
+the search, with a rate limit of its own; it was tried on a laptop first, and
+every lookup of the run at `a4c8dbb` above made it on GitHub.
 
 Not run on GitHub so far:
 
@@ -1668,33 +1672,34 @@ Not run on GitHub so far:
 - A PR from another repository, on any trigger. GitHub does not let a PR be
   opened from a branch of a repository to its own fork, so it could not be made
   on the fork.
-- What changed after `af4c357` and the run at `a4c8dbb` above did not take: of
-  the lookup step, a PR whose head repository is not named, and its failures on
-  a line, a page, a field or a time of the answer not as the API gives it and on
-  a listing that answers two ways of one PR (GitHub answered as it should each
-  time); and in the action, beyond what a dry run reads and prints, the fifth
-  reading of the files and the reading of the PR after a reading of the files
-  that came to nothing, the count of the reviewers asked in one run towards
-  `top-n`, the place held for one who has reviewed where this action cannot say
-  whether its request reached them, the reconciliation of a review request with
-  the PR's list of requested reviewers — read again after the wait before each
-  new try, and once more after a try that is refused — with the reviews read
-  before the request is sent again, the place held for a request that could not
-  be confirmed, which stays with one seen on that list at any reading of the PR
-  in the run, the comments listed again before an edit is sent again, the
-  failure on a comments page that names no next cursor, the edit of an earlier
-  comment when the newest is gone, and the lines the log prints when a run ends
-  without its comment; since 2026-11-28 also the PR read again before each
-  review request that follows a first, before one sent again after a wait, and
-  before the comment, with who has submitted a review read again with it; the
-  failure on an answer of GraphQL that has errors in it, on a field of the PR in
-  another shape than the API's, on an empty list of files where GitHub counts
-  files, and on a number given that is not the PR of the event; and a PR closed
-  or merged whose branch is gone. Nor anything changed after `b993847`: the list
-  of files read again while it is shorter than GitHub's count, and the comment's
-  line on a PR scored on fewer files than GitHub counts; the failure on an
-  object of the answer in another shape; who has reviewed read before the PR
-  between requests; a request found on the PR's list by the reading before it
+- What changed after `af4c357` and the run at `a4c8dbb` above did not take:
+  `reopened` on a PR that is ready for review, which brings a recommendation by
+  itself (the PR opened again above was a draft); of the lookup step, a PR met
+  twice in the listing counted once, a PR whose head repository is not named,
+  and its failures on a line, a page, a field or a time of the answer not as the
+  API gives it and on a listing that answers two ways of one PR (GitHub answered
+  as it should each time); and in the action, what the dry runs above did not
+  come to: the fifth reading of the files, the count of the reviewers asked in
+  one run towards `top-n`, the place held for one who has reviewed where this
+  action cannot say whether its request reached them, the reconciliation of a
+  review request with the PR's list of requested reviewers — read again after
+  the wait before each new try, and once more after a try that is refused — with
+  the reviews read before the request is sent again, the place held for a
+  request that could not be confirmed, which stays with one seen on that list at
+  any reading of the PR in the run, the comments listed again before an edit is
+  sent again, the failure on a comments page that names no next cursor, the edit
+  of an earlier comment when the newest is gone, and the lines the log prints
+  when a run ends without its comment; since 2026-11-28 also the PR read again
+  before each review request that follows a first, before one sent again after a
+  wait, and before the comment, with who has submitted a review read again with
+  it; the failure on an answer of GraphQL that has errors in it, on a field of
+  the PR in another shape than the API's, on an empty list of files where GitHub
+  counts files, and on a number given that is not the PR of the event; and a PR
+  closed or merged whose branch is gone. Nor anything changed after `b993847`:
+  the list of files read again while it is shorter than GitHub's count, and the
+  comment's line on a PR scored on fewer files than GitHub counts; the failure
+  on an object of the answer in another shape; who has reviewed read before the
+  PR between requests; a request found on the PR's list by the reading before it
   was to be sent again; a request of an earlier run seen at a later reading; the
   lookup step's checks of a branch name, of an owner and a repository name, of a
   closing time before the opening, and of control characters — a branch named
@@ -1721,16 +1726,17 @@ Not run on GitHub so far:
   a review read before the comment, and before it is sent again, while a request
   of the run is not confirmed; a try of a new comment that shows only to the
   look after a later one, edited to the text as the reading before that edit
-  shows it; and the run named in each comment, by which the comment of a stopped
-  run is written over a late try of an earlier run's comment with another text,
-  with what that try has on its record carried over; the record keeping as not
-  confirmed an earlier run's request that no reading showed, on the comment of a
-  run that stopped as on a recommendation; the comment of a run that stops once
-  the files are scored, where an earlier run's request was seen, with the
-  reviews read then where the last pass did not and the list of every reading; a
-  late comment's request not confirmed taken as made where a reading of the run
-  saw it; and a refused request of one a later reading shows on the list or
-  among the reviewers, not asked to be added by hand.
+  shows it; and the use of the run named in each comment (the line is printed in
+  the runs above), by which the comment of a stopped run is written over a late
+  try of an earlier run's comment with another text, with what that try has on
+  its record carried over; the record keeping as not confirmed an earlier run's
+  request that no reading showed, on the comment of a run that stopped as on a
+  recommendation; the comment of a run that stops once the files are scored,
+  where an earlier run's request was seen, with the reviews read then where the
+  last pass did not and the list of every reading; a late comment's request not
+  confirmed taken as made where a reading of the run saw it; and a refused
+  request of one a later reading shows on the list or among the reviewers, not
+  asked to be added by hand.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by
@@ -1755,8 +1761,9 @@ How each of that is covered:
   and to the listing by head, page by page. What GitHub answers to a real run
   is not in those tests; the step has been run by hand on real data ("The
   lookup, read-only, on a laptop").
-- The triggers, and which file has to be on which branch: only by tests that
-  compare the workflow files with what they should be.
+- The triggers, and which file has to be on which branch: by tests that compare
+  the workflow files with what they should be, and by the runs above as far as
+  they go: not, for one, by a PR opened again while ready for review.
 
 The tests ran on macOS, with its bash 3.2.57, and on no other system: on
 Linux, with the bash 5 of a GitHub-hosted runner, the lookup step has run in
