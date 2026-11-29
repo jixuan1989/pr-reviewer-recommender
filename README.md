@@ -1304,8 +1304,8 @@ event ("Inputs").
   push in the moment between the last reading of the PR and the write is not
   caught, nor a move of the tip between its last reading and the write. Who has
   submitted a review is read — where there is anybody to recommend, and
-  reviewers are to be requested or an earlier run left a request unconfirmed —
-  after the files and before the PR is read again, once more with each further
+  `request-reviewers` is on or an earlier run left a request unconfirmed — after
+  the files and before the PR is read again, once more with each further
   reading: a review submitted while the files were read takes the reviewer off
   the PR's list of requested reviewers, so going by the list alone would have
   them asked for the review they just gave, and read before the files, it would
@@ -1330,35 +1330,35 @@ event ("Inputs").
   the action stops with a message that says so.
 - To run again when the PR gets new commits, add `synchronize` to `types` of the
   `pull_request_target` workflow. The signal workflow has it from the start:
-  only an event starts a run, and a run recommends for the files the PR has
-  when the action reads it. A run whose head was pushed over before its lookup
-  finds no PR with that head commit and ends with a note; the run of the push
+  only an event starts a run, and a run recommends for the files the PR has when
+  the action reads it. A run whose head was pushed over before its lookup finds
+  no PR with that head commit and ends with a note; the run of the push
   recommends. Pushed over after, it names the PR and recommends for the files
   the PR has by then, the new head's; the run of that push follows and updates
-  the comment.
-  Both run on `reopened` as well: a PR closed and opened again is recommended for
-  as on opening. Neither runs on `edited`, which fires for every change to the
-  title and the description as well; so when the PR is made to target another
-  branch, nothing runs for that alone. Under `workflow_run` the next commit
-  brings a recommendation, as on any push; it reads the default branch, as every
-  run of that form does. With the `pull_request_target` example, which runs on
-  no push, the next run is a re-run of the job. A re-run is documented to keep
-  the commit and the ref it was started with; that it keeps the rest of the
-  event too was not tried. If it does, the action is given the base commit of
-  the branch the PR targeted then. It reads the PR's files as they are by then,
-  which are the ones against the new base, but finds the modules and the commit
-  history in the old branch. On such a run it requests no reviewer, under
-  `pull_request` and `pull_request_target` alike: the people chosen for a branch
-  the PR no longer targets are not those a run on the new one would choose, and
-  a request cannot be taken back. The comment is posted all the same, names
-  them, and says which branch was read and that no review was requested; they
-  can be added in the Reviewers box. With `synchronize` added, the next commit
-  brings a run started with the new base, which requests as usual.
-  Review requests are only ever added, never removed, and the reviews a PR is
-  already waiting on do not count towards the workload of the people requested
-  on it: a re-run does not demote them and request other people on top of them.
-  Whoever was asked before is not asked again, so the run on the new head asks
-  only people new to the PR, and only while fewer than `top-n` were asked in all.
+  the comment. Both run on `reopened` as well: a PR closed and opened again is
+  taken as one just opened: nothing for a draft. Neither runs on `edited`, which
+  fires for every change to the title and the description as well; so when the
+  PR is made to target another branch, nothing runs for that alone. Under
+  `workflow_run` the next commit brings a recommendation, as on any push; it
+  reads the default branch, as every run of that form does. With the
+  `pull_request_target` example, which runs on no push, the next run is a re-run
+  of the job. A re-run is documented to keep the commit and the ref it was
+  started with; that it keeps the rest of the event too was not tried. If it
+  does, the action is given the base commit of the branch the PR targeted then.
+  It reads the PR's files as they are by then, which are the ones against the
+  new base, but finds the modules and the commit history in the old branch. On
+  such a run it requests no reviewer, under `pull_request` and
+  `pull_request_target` alike: the people chosen for a branch the PR no longer
+  targets are not those a run on the new one would choose, and a request cannot
+  be taken back. The comment is posted all the same, names them, and says which
+  branch was read and that no review was requested; they can be added in the
+  Reviewers box. With `synchronize` added, the next commit brings a run started
+  with the new base, which requests as usual. Review requests are only ever
+  added, never removed, and the reviews a PR is already waiting on do not count
+  towards the workload of the people requested on it: a re-run does not demote
+  them and request other people on top of them. Whoever was asked before is not
+  asked again, so the run on the new head asks only people new to the PR, and
+  only while fewer than `top-n` were asked in all.
 
 ### What the comment looks like
 
@@ -1672,7 +1672,7 @@ Not run on GitHub so far:
   opened from a branch of a repository to its own fork, so it could not be made
   on the fork.
 - What changed after `af4c357` and the run at `a4c8dbb` above did not take:
-  `reopened` on a PR that is ready for review, which has the action run by
+  `reopened` on a PR that is ready for review, which starts the workflows by
   itself (the PR opened again above was a draft); of the lookup step, a PR met
   twice in the listing counted once, a PR whose head repository is not named, a
   PR open when the run was created and at another head now that keeps one at the
@@ -1681,56 +1681,58 @@ Not run on GitHub so far:
   a time of the answer not as the API gives it and on a listing that answers two
   ways of one PR (GitHub answered as it should each time); and in the action,
   what the dry runs above did not come to: the fifth reading of the files, the
-  count of the reviewers asked in one run towards `top-n`, the place held for
-  one who has reviewed where this action cannot say whether its request reached
-  them, the reconciliation of a review request with the PR's list of requested
-  reviewers — read again after the wait before each new try, and once more after
-  a try that is refused — with the reviews read before the request is sent
-  again, the place held for a request that could not be confirmed, which stays
-  with one seen on that list at any reading of the PR in the run, the comments
-  listed again before an edit is sent again, the failure on a comments page that
-  names no next cursor, the edit of an earlier comment when the newest is gone,
-  and the lines the log prints when a run ends without its comment; since
-  2026-11-28 also the PR read again before each review request that follows a
-  first, before one sent again after a wait, and before the comment, with who
-  has submitted a review read again with it; the failure on an answer of GraphQL
-  that has errors in it, on a field of the PR in another shape than the API's,
-  on an empty list of files where GitHub counts files, and on a number given
-  that is not the PR of the event; and a PR closed or merged whose branch is
-  gone. Nor anything changed after `b993847`: the list of files read again while
-  it is shorter than GitHub's count, and the comment's line on a PR scored on
-  fewer files than GitHub counts; the failure on an object of the answer in
-  another shape; who has reviewed read before the PR between requests; a request
-  found on the PR's list by the reading before it was to be sent again; a
-  request of an earlier run seen at a later reading; what the lookup step's
-  checks of a branch name, of an owner and a repository name, of a closing time
-  before the opening, and of control characters turn away (the names and times
-  of the runs above passed them), and a branch named `@`, which git allows and
-  the step takes since 2026-11-28; the comment of a run that stopped once it had
-  requested a review; the places counted before a request is sent again; a
-  request of the run taken as made once the PR's list shows it; the reviews read
-  again before the comment while a request of an earlier run is not seen; the PR
-  read again before the comment is sent again or written in place of one gone;
-  the failure on a page of reviews or a list of requested reviewers in another
-  shape than the API's; two branches told apart by a blank git allows at the end
-  of a name (U+00A0, say); a review found by the reading before a request was to
-  be sent again; the record of a run that stopped as the readings up to the stop
-  show it; an earlier run's request held after this run's request for the same
-  reviewer was refused; the failure on a review whose user is missing or in
-  another shape; a login a record names twice counted once; what the reading
-  before the comment is sent again or written in place of one gone shows of the
-  requests, and the comment written as it shows them; what the looks after an
-  answer gone astray show of other requests; a request of the run that could not
-  be confirmed taken as reviewed once a later reading shows a review; the
-  comment of a stopped run posted for an earlier request seen where no request
-  of the run holds a place; a late copy of an earlier comment written over by
-  that comment; a count of 0 for the files of a diff that GitHub gave a count
-  for before; who has submitted a review read before the comment, and before it
-  is sent again, while a request of the run is not confirmed; a try of a new
-  comment that shows only to the look after a later one, edited to the text as
-  the reading before that edit shows it; and the use of the run named in each
-  comment (the line is printed in the runs above), by which the comment of a
-  stopped run is written over a late try of an earlier run's comment with
+  reading of the PR after files that found nobody to recommend, the count of the
+  reviewers asked in one run towards `top-n`, the place held for one who has
+  reviewed where this action cannot say whether its request reached them, the
+  reconciliation of a review request with the PR's list of requested reviewers —
+  read again after the wait before each new try, and once more after a try that
+  is refused — with the reviews read before the request is sent again, the place
+  held for a request that could not be confirmed, which stays with one seen on
+  that list at any reading of the PR in the run, the comments listed again
+  before an edit is sent again, the failure on a comments page that names no
+  next cursor, the edit of an earlier comment when the newest is gone, and the
+  lines the log prints when a run ends without its comment; since 2026-11-28
+  also the PR read again before each review request that follows a first, before
+  one sent again after a wait, and before the comment, with who has submitted a
+  review read again with it; the failure on an answer of GraphQL that has errors
+  in it, on a field of the PR in another shape than the API's, on an empty list
+  of files where GitHub counts files, and on a number given that is not the PR
+  of the event; and a PR closed or merged whose branch is gone. Nor these,
+  changed after `b993847`: the list of files read again while it is shorter than
+  GitHub's count, and the comment's line on a PR scored on fewer files than
+  GitHub counts; the failure on an object of the answer in another shape; who
+  has reviewed read before the PR between requests; a request found on the PR's
+  list by the reading before it was to be sent again; a request of an earlier
+  run seen at a later reading; what the lookup step's checks of a branch name,
+  of an owner and a repository name, of a closing time before the opening, and
+  of control characters turn away (the names and times of the runs above passed
+  them), and what they let through that the runs did not have: an owner's login
+  with `_` in it, as managed users have, and a branch named `@`, which git
+  allows and the step takes since 2026-11-28; the comment of a run that stopped
+  once it had requested a review; the places counted before a request is sent
+  again; a request of the run taken as made once the PR's list shows it; the
+  reviews read again before the comment while a request of an earlier run is not
+  seen; the PR read again before the comment is sent again or written in place
+  of one gone; the failure on a page of reviews or a list of requested reviewers
+  in another shape than the API's; two branches told apart by a blank git allows
+  at the end of a name (U+00A0, say); a review found by the reading before a
+  request was to be sent again; the record of a run that stopped as the readings
+  up to the stop show it; an earlier run's request held after this run's request
+  for the same reviewer was refused; the failure on a review whose user is
+  missing or in another shape; a login a record names twice counted once; what
+  the reading before the comment is sent again or written in place of one gone
+  shows of the requests, and the comment written as it shows them; what the
+  looks after an answer gone astray show of other requests; a request of the run
+  that could not be confirmed taken as reviewed once a later reading shows a
+  review; the comment of a stopped run posted for an earlier request seen where
+  no request of the run holds a place; a late copy of an earlier comment written
+  over by that comment; a count of 0 for the files of a diff that GitHub gave a
+  count for before; who has submitted a review read before the comment, and
+  before it is sent again, while a request of the run is not confirmed; a try of
+  a new comment that shows only to the look after a later one, edited to the
+  text as the reading before that edit shows it; and the use of the run named in
+  each comment (the line is printed in the runs above), by which the comment of
+  a stopped run is written over a late try of an earlier run's comment with
   another text, with what that try has on its record carried over; the record
   keeping as not confirmed an earlier run's request that no reading showed, on
   the comment of a run that stopped as on a recommendation; the comment of a run
