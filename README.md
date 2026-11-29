@@ -1049,7 +1049,9 @@ event ("Inputs").
   list all the same — added by hand — or among those who have reviewed, the
   comment says that instead (`Already requested`, `Already reviewed`), not to
   add them by hand: added, a reviewer would be told once more of a PR they have
-  reviewed. The log keeps the refusal.
+  reviewed. The log keeps the refusal. Who has submitted a review is not read
+  again for a refusal alone: one refused last, who reviews in the moment before
+  the comment, is still asked to be added.
 - A review request is not repeated blind either. To ask for a reviewer and get no
   answer, or to be told "later": the action reads the PR's list of requested
   reviewers — after the last try as well, once more after a short wait before
@@ -1207,39 +1209,42 @@ event ("Inputs").
   listed then may be at work still: a comment it posts since is taken for a
   late try, and written over; one it edits since is not. That is looked at once,
   before the first try: a try sent again after a wait can still write over the
-  other run's comment, and a run of the new head that lists the comments before
-  that comment is up and writes after it leaves the places of the run that
-  stopped on no record, as for a run that failed before its comment. A change of
-  the base branch starts none: the job is to be run again by hand. The tip of
-  the base branch is not compared at these readings: on a
+  other run's comment — the look after a try that got no answer may even show
+  that comment, and the try after it writes over it all the same — and a run of
+  the new head that lists the comments before that comment is up and writes
+  after it leaves the places of the run that stopped on no record, as for a run
+  that failed before its comment. A change of the base branch starts none: the
+  job is to be run again by hand. The tip of the base branch is not compared at
+  these readings: on a
   busy branch it moves every few minutes, and stopped for every move a run
   would fail as a rule. Should the PR not be readable at such a moment, the
   job fails, before anything more is requested or posted — before a request
   that was to be sent again as well: the log then says that it is not known
   whether the try before landed, and the next run goes by the PR's list for
   that person.
-- A comment that cannot be posted fails the job (exit 1) rather than letting a run
-  pass that posted nothing. When reviewers were asked for on that run, the log
-  names them, and those whose request it could not confirm. Of the record it
+- A comment that cannot be posted fails the job (exit 1) rather than letting a
+  run pass that posted nothing. When reviewers were asked for on that run, the
+  log names them, and those whose request it could not confirm. Of the record it
   says what it knows. Every try refused by GitHub, and none before them left
-  open whether it landed: the comment is known not to be up, and those asked
-  for are on no record until the next run finds them on the PR's list. An
-  answer gone astray — or a try refused after one that got no answer, which may
-  have landed all the same: it is not known whether the comment is up, nor
-  whether there is a record. Where the try was an edit, it may show only after
-  the next run has listed the comments, and that run writes its comment over it
-  with what it listed. With the `concurrency` block the runs do not overlap, and
-  a run ends well only once its edit is confirmed or found: it takes a run that
-  failed so, or a listing older than an edit GitHub confirmed. Shown to a look
-  the next run makes after an edit of its own failed, it is written over all the
-  same. What only that edit had is lost then: a request it had as made that the
-  text listed had as not confirmed stays on the record as not confirmed, held
-  only where a run sees the request or a review; one the text listed did not
-  have is on no record, as for a run that failed before its comment ("Each
-  reviewer is asked once"): not asked again while on the PR's list or among the
-  reviewers, and its place free for another. Should the comment of this action
-  be gone since it was listed, the action edits an earlier one of its own, and
-  posts a new one only when none is left.
+  open whether it landed: the comment is known not to be up, and those asked for
+  are on no record until the next run finds them on the PR's list. An answer
+  gone astray — or a try refused after one that got no answer, which may have
+  landed all the same: it is not known whether the comment is up, nor whether
+  there is a record. Where the try was an edit, it may show only after the next
+  run has listed the comments, and that run writes its comment over it with what
+  it listed. With the `concurrency` block the runs do not overlap, and a run
+  ends well only once its edit is confirmed or found: it takes a run that failed
+  so, or a listing older than an edit GitHub confirmed. Shown to a look the next
+  run makes after an edit of its own failed, it is written over all the same.
+  What only that edit had is lost then: a request it had as made that the text
+  listed had as not confirmed stays on the record as not confirmed, held only
+  where a run sees the request or a review; one the text listed did not have is
+  on no record, as for a run that failed before its comment ("Each reviewer is
+  asked once"): not asked again while on the PR's list or among the reviewers,
+  and its place free for another, one place for each request lost so; one taken
+  off the list by hand with no review may be asked again. Should the comment of
+  this action be gone since it was listed, the action edits an earlier one of
+  its own, and posts a new one only when none is left.
 - Bots are recognised by their GitHub account type; the account name is only a
   fallback.
 - Drafts get nothing. The action reads the flag from the PR itself, so it does not
@@ -1254,7 +1259,9 @@ event ("Inputs").
   confirm: its record has the request as made, as after a stop between requests
   ("A request takes time"). Who has submitted a review is read for it then where
   the last pass over the files found nobody to recommend, and so did not read
-  it. With a new head by then, the files of that head are read and scored
+  it. Where no pass so far listed any files, the comments were not read either:
+  nothing is written, and the record stays as it was, with such a request as not
+  confirmed. With a new head by then, the files of that head are read and scored
   instead, and the same for another base branch or for a move of the base
   branch's tip — a PR stacked on another, with the one below merged meanwhile,
   is another diff. Each reading of the PR is one
