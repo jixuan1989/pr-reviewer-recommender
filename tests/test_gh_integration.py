@@ -98,6 +98,10 @@ def fake_gh(tmp_path, monkeypatch, gh_shim):
     monkeypatch.setenv("GH_CONFIG_DIR", str(config))
     monkeypatch.setenv("GH_HOST", "github.com")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    # Set in every job of GitHub Actions: a comment would name the run there
+    # (`RUN_LINE`), and no comment written here would be the text a test says.
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
     monkeypatch.setattr(reviewlog.time, "sleep", lambda seconds: None)  # no back-off waits
     yield server
     server.stop()
@@ -5229,6 +5233,89 @@ def test_action_takes_the_newest_of_its_tries_that_show_for_its_comment(scenario
         in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("changed, what, code", [
+    pytest.param({"state": "closed"}, "was closed", 0, id="closed"),
+    pytest.param({"head_sha": "f" * 40}, "got a new head", 1, id="another-head"),
+    pytest.param({"base_ref": "release/2.0"}, "was made to target another branch", 1, id="another-branch"),
+])
+def test_action_reads_the_pull_request_before_it_edits_the_comment_of_a_try_before_it_to_the_text_sent_last(
+        scenario, monkeypatch, capsys, changed, what, code):
+    """As above, and the pull request changes by the look that finds the
+    comment of the first try: closed, pushed to, made to target another
+    branch. It is read before that comment is edited to the text sent last:
+    the recommendation is not written there. The comment of the run is up all
+    the same, and the comment that says the run stopped is written over it,
+    with the record — yan's place on it."""
+    listings = _first_try_shows_after_the_second(scenario, monkeypatch)
+    ours = action._our_comments
+
+    def changed_by_the_look(*args):
+        found = ours(*args)
+        if len(listings) == 4:                                        # the look after the second try
+            scenario.pull.update(changed)
+        return found
+
+    monkeypatch.setattr(action, "_our_comments", changed_by_the_look)
+    assert action.main() == code
+    posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
+    stopped = _stopped(what, "`alice`, `BobHu` and `carol`", *ORDER, "yan")
+    assert [body["body"] for _, body in scenario.calls("PATCH")][1:] == [stopped]
+    assert len(posted) == 2 and [c["body"] for c in scenario.comments] == [stopped]
+    assert ("note: the comment of this run is up all the same: a try before the last landed, with the text of that "
+            "try") in capsys.readouterr().err
+
+
+def test_action_says_its_comment_may_keep_the_record_where_it_stopped_before_the_corrective_edit_and_cannot_list(
+        scenario, monkeypatch, capsys):
+    """As above, closed by the look that finds the comment of the first try,
+    and the comments cannot be listed for the comment that says the run
+    stopped. Nothing more is written, and the run fails; the comment of the
+    first try is up, with its record, and the log says the record may be up."""
+    listings = _first_try_shows_after_the_second(scenario, monkeypatch)
+    ours = action._our_comments
+
+    def closed_by_the_look(*args):
+        if len(listings) == 4:                                        # the listing for the comment of a stopped run
+            raise action.GhError(["api", "graphql"], "injected 502 (HTTP 502)", 502)
+        found = ours(*args)
+        if len(listings) == 4:                                        # the look after the second try
+            scenario.pull.update(state="closed")
+        return found
+
+    monkeypatch.setattr(action, "_our_comments", closed_by_the_look)
+    assert action.main() == 1
+    assert len(scenario.calls("PATCH")) == 1 and len(scenario.comments) == 1
+    assert ("note: reviews were requested on this run from @alice, @bobhu and @carol; " + action._MAYBE_ON_RECORD
+            + ", and the next run finds them on the pull request's list of requested reviewers") \
+        in capsys.readouterr().err
+
+
+def test_action_edits_the_comment_of_a_try_before_it_to_what_the_reading_before_the_edit_shows(
+        scenario, monkeypatch):
+    """As above, and the earlier run had asked zoe as well, without its being
+    confirmed either; zoe is on the list by the look that finds the comment of
+    the first try. The reading before that comment is edited shows it: the
+    edit carries zoe's place on the record with yan's, which the text sent
+    last did not have."""
+    listings = _first_try_shows_after_the_second(scenario, monkeypatch)
+    scenario.comments[:] = [_old(unconfirmed=["yan", "zoe"])]
+    ours = action._our_comments
+
+    def zoe_by_the_look(*args):
+        found = ours(*args)
+        if len(listings) == 4:                                        # the look after the second try
+            scenario.pull["requested_reviewers"].append("zoe")
+        return found
+
+    monkeypatch.setattr(action, "_our_comments", zoe_by_the_look)
+    assert action.main() == 0
+    posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
+    assert len(posted) == 2 and posted[1].endswith("\n" + record(*ORDER, "yan"))
+    edited = [body["body"] for _, body in scenario.calls("PATCH")][1:]
+    assert len(edited) == 1 and edited[0].endswith("\n" + record(*ORDER, "yan", "zoe"))
+    assert [c["body"] for c in scenario.comments] == edited
+
+
 @pytest.mark.parametrize("status", [
     pytest.param(404, id="gone"),
     pytest.param(403, id="refused"),
@@ -5503,8 +5590,9 @@ def test_action_takes_a_request_it_could_not_confirm_as_reviewed_once_the_look_a
     carried out either, and its answer is lost; bobhu submits a review just
     then. The look at the reviews that tells whether carol's request landed is
     a reading of the run like the others: bobhu has reviewed, and is not to
-    be added by hand; their place is held. No later reading reads the reviews:
-    nothing of an earlier run is waited for."""
+    be added by hand; their place is held. The reading before the comment
+    reads the reviews as well — a request of the run, bobhu's, is not
+    confirmed — and shows the same; in the test below no later reading does."""
     monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
     scenario.reject_reviewers = {"bobhu": 502}                  # every try for BobHu: not carried out
     real = scenario.route
@@ -5527,6 +5615,37 @@ def test_action_takes_a_request_it_could_not_confirm_as_reviewed_once_the_look_a
     out = capsys.readouterr().out
     assert "note: @bobhu, whose review request this run could not confirm (" in out
     assert "(HTTP 502)), has submitted a review since: their place is held" in out
+
+
+def test_action_says_in_the_comment_of_a_stopped_run_who_the_look_after_a_lost_answer_shows_has_reviewed(
+        scenario, monkeypatch, capsys):
+    """As above, and the pull request is closed in the wait after carol's
+    first try: the reading before the try again finds it so, and the run
+    stops. Nothing of an earlier run is waited for, so neither that reading
+    nor the stop reads the reviews: the looks after carol's lost answer are
+    the only readings that show bobhu's review. The comment that says the run
+    stopped has it: whether bobhu's request reached them before they reviewed
+    is not known."""
+    scenario.reject_reviewers = {"bobhu": 502}                  # every try for BobHu: not carried out
+    real = scenario.route
+    first = []
+
+    def route(method, path, body):
+        if method == "POST" and "requested_reviewers" in path and body["reviewers"] == ["carol"] and not first:
+            first.append(1)
+            scenario.reviews.append({"user": {"login": "BobHu"}, "state": "COMMENTED"})
+            return 502, {"message": "injected 502"}, ""
+        return real(method, path, body)
+
+    scenario.route = route
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: scenario.pull.update(state="closed") if first else None)
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu", "bobhu", "bobhu", "carol"]
+    [body] = [c["body"] for c in scenario.comments]
+    assert "It is not known whether the review request for `BobHu` reached GitHub before they reviewed." in body
+    assert "It is not known whether the review request for `carol` reached GitHub (injected 502 (HTTP 502))." in body
+    assert body.endswith("\n" + record("alice", unconfirmed=["carol", "bobhu"]))
+    assert ("(HTTP 502)), has submitted a review since: their place is held" in capsys.readouterr().out)
 
 
 def test_action_counts_an_earlier_request_the_look_after_a_lost_answer_shows(scenario, monkeypatch, capsys):
@@ -5558,3 +5677,114 @@ def test_action_counts_an_earlier_request_the_look_after_a_lost_answer_shows(sce
     assert looks and _asked(scenario) == ["bobhu"]
     assert scenario.comments[0]["body"].endswith("\n" + record("alice", "yan", unconfirmed=["bobhu"]))
     assert "note: the review request for @bobhu was not sent again after an answer" in capsys.readouterr().out
+
+
+# ---------- the fifteenth round: the run named in the comment ----------
+
+RUN = "12345678901.3"
+
+
+def _of_run(body: str, run: str) -> str:
+    """`body` as a job of GitHub Actions writes it: the run named on the line
+    before the record."""
+    head, _, last = body.rpartition("\n")
+    return f"{head}\n{action.RUN_HEAD}{run}{action.RUN_TAIL}\n{last}"
+
+
+def _in_a_job_of_run(monkeypatch, run: str) -> None:
+    identifier, attempt = run.split(".")
+    monkeypatch.setenv("GITHUB_RUN_ID", identifier)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", attempt)
+
+
+def _stopped_between_requests(scenario, monkeypatch) -> list[str]:
+    _after_the_first_request(scenario, lambda: scenario.pull.update(state="closed"))
+    return [_of_run(_stopped("was closed", "`alice`", "alice"), RUN)]
+
+
+def _stopped_before_the_comment_is_sent_again(scenario, monkeypatch) -> list[str]:
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: scenario.pull.update(state="closed"))
+    scenario.fail_queue.append((f"POST /{SLUG}/issues/{NUMBER}/comments", 502, 1))
+    return [_of_run(_stopped("was closed", "`alice`, `BobHu` and `carol`", *ORDER), RUN)]
+
+
+@pytest.mark.parametrize("stop", [
+    pytest.param(None, id="the-recommendation"),
+    pytest.param(_stopped_between_requests, id="stopped-between-requests"),
+    pytest.param(_stopped_before_the_comment_is_sent_again, id="stopped-before-the-comment-is-sent-again"),
+])
+def test_action_names_its_run_on_the_line_before_the_record(scenario, monkeypatch, stop):
+    """In a job of GitHub Actions, the action names the run and its attempt on
+    the line before the record of each comment it writes: its recommendation,
+    and the comment of a run that stopped — between two review requests, or
+    before its comment was sent again."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    expected = stop(scenario, monkeypatch) if stop else None
+    assert action.main() == 0
+    bodies = [c["body"] for c in scenario.comments]
+    if expected is None:
+        assert len(bodies) == 1 and bodies[0].endswith(
+            f"</details>\n\n<!-- pr-reviewer-recommender run: {RUN} -->\n" + record(*ORDER))
+    else:
+        assert bodies == expected
+
+
+def test_action_writes_the_comment_of_a_stopped_run_over_a_late_try_of_an_earlier_comment_with_another_text(
+        scenario, monkeypatch, capsys):
+    """As above (the late copy), with the comments named for the runs that
+    wrote them. The earlier run sent its comment again with another text —
+    the reading before the try again showed yan's request — and the first try
+    shows only now, with the text it was sent with. That text is none listed,
+    and it names the run of the one listed: a try of that run, not another
+    run's, and the comment that says this run stopped is written over the
+    newer, the older taken out. Not written, alice's place would be on no
+    record."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old("zed", "yan"), "body": _of_run(_old("zed", "yan")["body"], "111.1")}]
+
+    def a_late_try_and_closed():
+        scenario.comments.insert(0, {**_old("zed"), "id": 54, "body": _of_run(_old("zed")["body"], "111.1")})
+        scenario.pull.update(state="closed")
+
+    _after_the_first_request(scenario, a_late_try_and_closed)
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]
+    assert [(c["id"], c["body"]) for c in scenario.comments] == [
+        (55, _of_run(_stopped("was closed", "`alice`", "zed", "yan", "alice"), RUN))]
+    assert "written by another run" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("written", [
+    pytest.param("posted", id="a-comment-posted-by-another-run"),
+    pytest.param("edited", id="the-comment-listed-edited-by-its-run"),
+])
+def test_action_does_not_write_the_comment_of_a_stopped_run_over_one_written_since_whatever_run_it_names(
+        scenario, monkeypatch, capsys, written):
+    """The comment listed names an earlier run. By the time the comments are
+    listed again to write that this run stopped, a comment new since names
+    another run — with the text of the one listed but for the run — or the
+    one listed has another text, written since by the run it names: without
+    the `concurrency` block, a run can be at work while this one is. Neither
+    is a try that shows late, and the comment that says this run stopped is
+    not written over them; the log names alice."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    listed = _of_run(_old("zed")["body"], "111.1")
+    scenario.comments = [{**_old("zed"), "body": listed}]
+    since = (_of_run(_old("zed")["body"], "333.1") if written == "posted"
+             else _of_run(_old("zed", "yan")["body"], "111.1"))
+
+    def written_since_and_closed():
+        if written == "posted":
+            scenario.comments.append({**_old("zed"), "id": 56, "body": since})
+        else:
+            scenario.comments[0]["body"] = since
+        scenario.pull.update(state="closed")
+
+    _after_the_first_request(scenario, written_since_and_closed)
+    assert action.main() == 0
+    assert [c["body"] for c in scenario.comments] == ([listed, since] if written == "posted" else [since])
+    assert _issue_writes(scenario) == []
+    err = capsys.readouterr().err
+    assert ("note: a comment of this action was written by another run since this run listed them: the comment that "
+            "says this run stopped is not written over it") in err
+    assert NO_RECORD in err

@@ -190,6 +190,16 @@ RECORD_TAIL = " -->"
 _LOGINS = r" [A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*"
 RECORD_LINE = re.compile(re.escape(RECORD_HEAD) + f"(?:{_LOGINS})?"
                         + f"(?:{re.escape(RECORD_UNCONFIRMED)}{_LOGINS})?" + re.escape(RECORD_TAIL))
+# The line before it, on a comment that a job of GitHub Actions wrote: the
+# run and the attempt of that job (`GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, set
+# in every job), which GitHub does not show either. The text of one run's
+# comment can differ from one try to the next — a reading between them may
+# show more of the requests — and two runs can write the same text: the run
+# it names tells a try of an earlier run's comment that shows late from a
+# comment that another run wrote since (`_post_stopped`).
+RUN_HEAD = "<!-- pr-reviewer-recommender run: "
+RUN_TAIL = " -->"
+RUN_LINE = re.compile(re.escape(RUN_HEAD) + r"([0-9]+\.[0-9]+)" + re.escape(RUN_TAIL))
 
 
 @dataclass
@@ -453,6 +463,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         held = (f"No review was requested on this run: the reviewers above were chosen for `{read}`, and the pull "
                 f"request targets `{other}` (see the note above). Add them in the Reviewers box if they fit the "
                 "change.")
+    run = _this_run()     # named in every comment this run writes (`RUN_LINE`)
     outcome = _request_reviewers(owner, name, pr_number, top, reviewed, signals.asked_before, signals.unresolved,
                                  request and not held, dry_run, budget=cfg.effective_top_n(), held=held,
                                  listed=listed, reading=pr)
@@ -464,10 +475,11 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         # next.
         why, code, what = outcome.stopped
         print(why, file=sys.stderr if code else sys.stdout)
-        return _post_stopped(owner, name, pr_number, outcome, signals.ident, what, signals.earlier, code)
+        return _post_stopped(owner, name, pr_number, outcome, signals.ident, what, signals.earlier, code, run=run)
+
     def render() -> str:
         return _render(top, modules, cfg, outcome, signals.ident, read_from=(read, other) if other else None,
-                       listed_of=listed_of)
+                       listed_of=listed_of, run=run)
 
     body = render()
     print(f"--- comment ---\n{body}\n---------------")
@@ -503,7 +515,10 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         _post_comment(owner, name, pr_number, body, signals.earlier, check=check)
     except _Changed as changed:
         print(changed.why, file=sys.stderr if changed.code else sys.stdout)
-        if changed.unsure is not None:
+        if changed.up:
+            print("note: the comment of this run is up all the same: a try before the last landed, with the text "
+                  "of that try", file=sys.stderr)
+        elif changed.unsure is not None:
             print("note: the comment of this run may be up all the same: the answer to the try before did not "
                   f"confirm it ({_reason(changed.unsure)})", file=sys.stderr)
         # Where it may be up, it is advice for the pull request as it was; and
@@ -512,7 +527,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         # comment of this run, where it is up by then. Where no request holds a
         # place, nothing more is written.
         return _post_stopped(owner, name, pr_number, outcome, signals.ident, changed.what, signals.earlier,
-                             changed.code, ours=texts, may_be_up=changed.unsure is not None)
+                             changed.code, ours=texts, may_be_up=changed.up or changed.unsure is not None, run=run)
     except _Unsure as e:
         # The answer to a try did not confirm it, and the pull request could
         # not be read before it was to be sent again: not sent again, and the
@@ -530,7 +545,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
 
 def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, ident, what: str,
                   earlier: list[Comment], code: int, ours: list[str] | tuple[str, ...] = (),
-                  may_be_up: bool = False) -> int:
+                  may_be_up: bool = False, run: str | None = None) -> int:
     """Post the comment of a run that stopped once it had requested a review:
     no recommendation, what became of the requests, and the record. Without
     the record, the next run would not know whom this one asked, and would ask
@@ -542,19 +557,23 @@ def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, iden
 
     `earlier` are this action's comments as listed before anything was
     written; `ours` the texts of this run's recommendation, where it was sent
-    and `may_be_up` — its answer did not confirm it. The comments are listed
-    again first. One whose text is none of those listed before and none of
-    this run's was written by another run: the run of a new head, which starts
-    when the head moves. Written over, the recommendation for that head would
-    give way to this stale one, so nothing is written, and the log names
-    those asked. A comment new since with the text of one listed before is a
+    and `may_be_up` — its answer did not confirm it; `run` this run
+    (`_this_run`), named in the comment. The comments are listed again first.
+    One whose text is none of those listed before and none of this run's was
+    written by another run: the run of a new head, which starts when the head
+    moves. Written over, the recommendation for that head would give way to
+    this stale one, so nothing is written, and the log names those asked. Two
+    kinds are not: a comment new since with the text of one listed before is a
     copy of it that shows late — the answer to the try that wrote it went
-    astray, and the try after wrote the same — and has its record: written
-    over, as this run's own is where it is up.
+    astray, and the try after wrote the same — and so is one new since that
+    names the run of one listed before, whatever its text: the readings
+    between that run's tries may have shown more, and the text with them.
+    Each has that run's record, and is written over, as this run's own is
+    where it is up.
     """
     if outcome.dry_run or not (outcome.requested or outcome.unconfirmed or outcome.reviewed_unsure or outcome.seen):
         return code
-    body = _render_stopped(outcome, ident, what)
+    body = _render_stopped(outcome, ident, what, run)
     print(f"--- comment ---\n{body}\n---------------")
     # Of the record, before anything is written by this: where this run's
     # recommendation may be up, it may be there; else it is not.
@@ -565,7 +584,9 @@ def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, iden
         _name_the_asked(outcome, record)
         raise
     known = {c.body for c in earlier} | set(ours)
-    if any(c.body not in known for c in now):
+    listed = {c.id for c in earlier}
+    runs = {c.run for c in earlier if c.run}      # the runs that wrote those listed before
+    if any(c.body not in known and (c.id in listed or c.run not in runs) for c in now):
         print("note: a comment of this action was written by another run since this run listed them: the comment "
               "that says this run stopped is not written over it", file=sys.stderr)
         _name_the_asked(outcome, record)
@@ -958,13 +979,16 @@ class _Changed(_NotAgain):
     became of the pull request, in a few words, and `listed` who is on its
     list of requested reviewers by the reading that found it changed: what
     became of the requests is to be seen there all the same, for the record
-    of a run that stops (`_request_reviewers`)."""
+    of a run that stops (`_request_reviewers`). `up`: a comment of this run is
+    up — a try before the last, found by a look, with the text of that try
+    (`_post_comment`)."""
 
     def __init__(self, why: str, code: int, what: str, listed: set[str]) -> None:
         super().__init__(why)
         self.code = code
         self.what = what
         self.listed = listed
+        self.up = False
 
 
 def _unchanged(owner: str, name: str, pr_number: int, reading: dict,
@@ -1591,6 +1615,25 @@ class Comment:
     id: int
     body: str
     record: Record   # whom the action had asked for when it wrote it
+    run: str | None = None   # the run that wrote it, as `RUN_LINE` names it; None where it names none
+
+
+def _this_run() -> str | None:
+    """The run of GitHub Actions this job is of, and its attempt, as the line
+    before the record names them (`RUN_LINE`). None where either is not set,
+    or is not a number — the action run outside GitHub Actions, say: its
+    comments then name no run, and are told apart by their text alone, as
+    those of the action before it named one."""
+    run, attempt = (os.environ.get(var, "").strip() for var in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    return f"{run}.{attempt}" if re.fullmatch(r"[0-9]+", run) and re.fullmatch(r"[0-9]+", attempt) else None
+
+
+def _run_of(body: str) -> str | None:
+    """The run that the line before the record of a comment of this action
+    names — the title and the record are two lines at least — or None where
+    that line is not such a line."""
+    named = RUN_LINE.fullmatch(body.rstrip("\r\n").split("\n")[-2].rstrip("\r"))
+    return named.group(1) if named else None
 
 
 def _recorded(body: str) -> Record | None:
@@ -1653,7 +1696,7 @@ def _our_comments(owner: str, name: str, pr_number: int) -> list[Comment]:
                 continue
             recorded = _recorded(body)
             if recorded is not None and body.startswith(MARKER):
-                out.append(Comment(int(node["databaseId"]), body, recorded))
+                out.append(Comment(int(node["databaseId"]), body, recorded, _run_of(body)))
             else:
                 print(f"note: comment {node['databaseId']} is under a title of this action but is not "
                       "known to be this action's: left alone")
@@ -1768,8 +1811,18 @@ def _post_comment(owner: str, name: str, pr_number: int, body: str, earlier: lis
             # last: it is up with the text of that try, which has less of the
             # review requests than the readings since showed. Edited to the
             # text sent last; posted once more, the comment would be up twice.
+            # The pull request is read before that edit, as before any write
+            # after a while: changed by then, the recommendation is not
+            # written, and the comment of this run that is up is where the
+            # comment that says the run stopped goes (`_run`). The text can
+            # only have changed where `check` is given.
             print(f"note: recommendation comment {comment_id} is up with the text of a try before the last: it is "
                   "edited to the text sent last")
+            try:
+                checked("before its comment was edited to the text sent last")
+            except _Changed as changed:
+                changed.up = True
+                raise
             edit(comment_id, posted=True)
     finally:
         with contextlib.suppress(OSError):
@@ -1841,11 +1894,12 @@ def _take_out(owner: str, name: str, comment_id: int) -> None:
 
 def _render(
     cands: list[Candidate], modules: list[str], cfg: Config, outcome: Requests, ident=None,
-    read_from: tuple[str, str] | None = None, listed_of: tuple[int, int] | None = None,
+    read_from: tuple[str, str] | None = None, listed_of: tuple[int, int] | None = None, run: str | None = None,
 ) -> str:
     """`read_from`: (the branch whose commit was on disk, the branch the PR
     targets) when they differ. `listed_of`: (how many files GitHub listed, how
-    many it counts) when it listed fewer."""
+    many it counts) when it listed fewer. `run`: the run that writes it
+    (`_this_run`), where it is known."""
     show = ident.display if ident else (lambda login: login)
     named = [m for m in modules if m != UNASSIGNED]
     lines = [MARKER, "", _modules_line(named), ""]
@@ -1886,18 +1940,27 @@ def _render(
         "on both sides of a dependency between a touched module and its neighbours. "
         "People with several reviews waiting rank lower.",
         "</details>",
-        # Not shown by GitHub: what tells the next run whom this action asked,
-        # and for whom that is not known to have landed.
+        # Not shown by GitHub: the run that wrote it, and what tells the next
+        # run whom this action asked, and for whom that is not known to have
+        # landed.
         "",
-        _record_line([login for login in outcome.record if login not in outcome.unresolved], outcome.unresolved),
+        *_closing(outcome, run),
     ]
     return "\n".join(lines)
 
 
-def _render_stopped(outcome: Requests, ident, what: str) -> str:
+def _closing(outcome: Requests, run: str | None) -> list[str]:
+    """The last lines of a comment: the run that writes it, where it is known,
+    and the record."""
+    return [*([RUN_HEAD + run + RUN_TAIL] if run else []),
+            _record_line([login for login in outcome.record if login not in outcome.unresolved], outcome.unresolved)]
+
+
+def _render_stopped(outcome: Requests, ident, what: str, run: str | None = None) -> str:
     """The comment of a run that stopped once it had requested a review
     (`_post_stopped`): no recommendation — it was made for the pull request as
-    it was — what became of the requests, and the record."""
+    it was — what became of the requests, and the record; `run` as for
+    `_render`."""
     show = ident.display if ident else (lambda login: login)
     # Named without an @: they were told of the request, and a mention would
     # tell them once more.
@@ -1910,9 +1973,7 @@ def _render_stopped(outcome: Requests, ident, what: str) -> str:
     if outcome.reviewed_unsure:
         parts.append(f"It is not known whether the review request for {at(outcome.reviewed_unsure)} reached GitHub "
                      "before they reviewed.")
-    return "\n".join([MARKER, "", " ".join(parts), "",
-                      _record_line([login for login in outcome.record if login not in outcome.unresolved],
-                                   outcome.unresolved)])
+    return "\n".join([MARKER, "", " ".join(parts), "", *_closing(outcome, run)])
 
 
 def _count(n: int, noun: str) -> str:

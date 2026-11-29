@@ -858,7 +858,9 @@ What this form does not cover:
   before the run as a rival, whatever its head, would leave 3 to 49 of them at
   each of those settings: written to the right PR, of the 2,520 cases, 392 in
   place of 876. Of the 7 of
-  apache/iotdb no rule wrote to a wrong PR, and none left one out. Where the
+  apache/iotdb no rule wrote to a wrong PR, and where the times are right only
+  counting every closed PR as a rival left any out: written to the right PR,
+  of the 196 cases, 36 in place of 84. Where the
   run is put before its PR by its times, that PR is left out: nothing is
   written to, and the run ends with a note. `DESIGN.md` §11 has the numbers,
   and the two PRs each kind of rival is about. What is written in a wrong
@@ -876,7 +878,8 @@ What this form does not cover:
   branch being neither changed nor rewritten in between: one comment, edited
   in place, and nobody asked twice. Not always the same people: the
   other's own run may have ended without writing, on a listing it could not
-  settle, and two runs read the rest of what a recommendation is made of — the
+  settle — those asked on it then get a notification that its own run did not
+  send — and two runs read the rest of what a recommendation is made of — the
   reviews waiting elsewhere, the merged PRs — at different moments. The rule
   above is not made stricter for it.
   In the replay, every closed PR was taken for one that started a run at the
@@ -997,12 +1000,15 @@ event ("Inputs").
   then too: found, the write is taken as done; not found, the run fails on the
   failure that left it open. Can the comments not be read at such a moment,
   the job fails: better a red run than two comments. Before a comment is sent
-  again after the wait, and before another comment of this action's is
-  edited, or a new one posted, after the one to be edited was found gone, the
-  PR is read again: closed, a draft, at another head or on another branch by
-  then, the recommendation is not written; where a request of the run holds a
-  place, the comment that says the run stopped is, and the log says whether
-  the try before may have landed all the same. That reading counts as the
+  again after the wait, before another comment of this action's is edited, or
+  a new one posted, after the one to be edited was found gone, and before a
+  try that shows late is edited to the text sent last (below), the PR is read
+  again: closed, a draft, at another head or on another branch by then, the
+  recommendation is not written; where a request of the run holds a place,
+  the comment that says the run stopped is, and the log says whether the try
+  before may have landed all the same. A try that shows late is up, and the
+  log says so: the comment that says the run stopped is written over it, or,
+  where no request holds a place, it stays as it is. That reading counts as the
   others do, with who has submitted a review read first while an earlier
   run's request is not seen, or one of the run's own is not confirmed: a
   request it shows is taken in, and the comment, and the comment that says
@@ -1016,8 +1022,10 @@ event ("Inputs").
   later run that writes edits the newest and takes them out. Should
   GitHub carry out an edit after one sent later — the answer to the first
   lost, the second sent after the wait — the comment has the text of the
-  first: the run's own requests are on its record all the same, and an
-  earlier run's request that only the reading in between showed is not.
+  first: the run's own requests are on its record all the same, though one
+  that only the reading in between confirmed is there as not confirmed —
+  should it be taken off by hand with no review, a later run may ask again —
+  and an earlier run's request that only the reading in between showed is not.
   Should the recommendation of
   the run show only after the comments were listed for that comment, both are
   up — as for a comment that shows late, above — until a later run that writes
@@ -1157,16 +1165,24 @@ event ("Inputs").
   that comment is written, and one of this action's that another run wrote
   since this run listed them — a text that is none of those listed then and
   none this run wrote — is not written over: the log names those asked
-  instead. One new since with the text of one listed then is a copy of it that
-  shows late, with its record, and is written over, with or without the
-  `concurrency` block. A late copy with another text is not told from another
-  run's comment: an earlier run that sent its comment again with what a
-  reading in between showed, and whose try before the last shows only by
-  then, has its copy taken for another run's, and the places of the run that
-  stopped are on no record, as for a run that failed before its comment. The
-  other way round, without the `concurrency` block, another run's comment
-  with the very text of one listed then is taken for a copy, and written over.
-  That is looked at once, before the first try: a try sent again
+  instead. Two kinds are not another run's, and are written over, with or
+  without the `concurrency` block: one new since with the text of one listed
+  then, a copy of it that shows late, with its record; and one new since that
+  names the run of one listed then, whatever its text (the line before the
+  record, "What the comment looks like"): a try of that run's comment that
+  shows late — the run sent it again with what a reading in between showed,
+  and the try before the last shows only by then. Its record is that run's.
+  A comment that names no run — written by the action run outside GitHub
+  Actions, or by a version before it named one — is told by its text alone: a
+  late copy of such a comment with another text is taken for another run's,
+  and the places of the run that stopped are on no record, as for a run that
+  failed before its comment; and two such runs at once can write the very
+  same text, and the comment of one is taken for a copy of the other's, and
+  written over. So is a late copy of a run none of whose comments
+  showed to the listing at the start. Without the `concurrency` block, a run
+  whose comment was listed then may be at work still: a comment it posts
+  since is taken for a late try, and written over; one it edited since is
+  not. That is looked at once, before the first try: a try sent again
   after a wait can still write over the other run's comment, and a run of the
   new head that lists the comments before that comment is up and writes after
   it leaves the places of the run that stopped on no record, as for a run that
@@ -1318,6 +1334,7 @@ No review was requested (`request-reviewers: false`).
 Commits and reviews in the modules this PR touches, each weighted by a 180-day half-life. A PR that touches several modules adds a bonus for people with history in every one of them, and for people with history on both sides of a dependency between a touched module and its neighbours. People with several reviews waiting rank lower.
 </details>
 
+<!-- pr-reviewer-recommender run: 12345678901.1 -->
 <!-- pr-reviewer-recommender requested: -->
 ```
 
@@ -1340,7 +1357,14 @@ note.
 
 The last line is an HTML comment, which GitHub does not show. It is what tells
 the comment of this action from any other, and it keeps what no API keeps: the
-reviewers this action asked on the PR — here none. A request that could not be
+reviewers this action asked on the PR — here none. The line before it is one
+too, on a comment written in a job of GitHub Actions: the run and the attempt
+of that job (`GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`, which GitHub sets in
+every job). The text of one run's comment can differ from one try to the next,
+and without that line two runs could write the same text: a run that stops
+goes by it to tell a try of an earlier run's comment that shows late from a
+comment another run wrote since ("Behaviour"). Run outside GitHub Actions, the
+action writes no such line. A request that could not be
 confirmed is set apart after `; unconfirmed:`, as in
 `<!-- pr-reviewer-recommender requested: alice,bob; unconfirmed: henry -->`: it
 holds a place towards `top-n`, and is not claimed as made ("Behaviour"). One
@@ -1621,8 +1645,10 @@ Not run on GitHub so far:
   comment written over by that comment; a count of 0 for the files of a diff
   that GitHub gave a count for before; who has submitted a review read before
   the comment, and before it is sent again, while a request of the run is not
-  confirmed; and a try of a new comment that shows only to the look after a
-  later one, edited to the text sent last.
+  confirmed; a try of a new comment that shows only to the look after a
+  later one, edited to the text sent last, with the PR read before that edit;
+  and the run named in each comment, by which the comment of a stopped run is
+  written over a late try of an earlier run's comment with another text.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by

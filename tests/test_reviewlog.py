@@ -386,6 +386,61 @@ def test_the_record_is_read_from_the_last_line_and_nowhere_else():
         assert read(not_a_record) is None
 
 
+def test_comment_names_the_run_that_wrote_it_on_the_line_before_the_record():
+    """Written by a job of GitHub Actions, the comment names the run and its
+    attempt on the line before the record, an HTML comment as well; so does
+    the comment of a run that stopped. Where the run is not known, no such
+    line is written."""
+    outcome = _outcome(requested=["alice"], record=["alice"])
+    named = "\n<!-- pr-reviewer-recommender run: 12345678901.2 -->\n<!-- pr-reviewer-recommender requested: alice -->"
+    body = action._render([_candidate("alice", 9.0)], ["java/a"], CFG, outcome, run="12345678901.2")
+    assert body.endswith("</details>\n" + named)
+    assert action._recorded(body) == action.Record(requested=("alice",))
+    assert action._run_of(body) == "12345678901.2"
+    stopped = action._render_stopped(outcome, None, "was closed", "12345678901.2")
+    assert stopped.endswith("from `alice`.\n" + named) and action._run_of(stopped) == "12345678901.2"
+    assert action._render_stopped(outcome, None, "was closed").endswith(
+        "from `alice`.\n\n<!-- pr-reviewer-recommender requested: alice -->")
+
+
+def test_the_run_is_read_from_the_line_before_the_record_and_nowhere_else():
+    run_of = action._run_of
+    named, record = "<!-- pr-reviewer-recommender run: 123.1 -->", "<!-- pr-reviewer-recommender requested: -->"
+    assert run_of(f"x\n{named}\n{record}") == "123.1"
+    assert run_of(f"x\r\n{named}\r\n{record}\r\n") == "123.1"                  # as stored, or trimmed
+    for not_named in (f"x\n{record}",                                           # none
+                      f"{named}\nx\n{record}",                                  # not the line before the record
+                      f"x\n{named} \n{record}",
+                      f"x\n {named}\n{record}",
+                      "x\n<!-- pr-reviewer-recommender run: 123 -->\n" + record,         # no attempt
+                      "x\n<!-- pr-reviewer-recommender run: 123.1.2 -->\n" + record,
+                      "x\n<!-- pr-reviewer-recommender run: 12a.1 -->\n" + record,
+                      "x\n<!-- pr-reviewer-recommender run:  123.1 -->\n" + record,
+                      "x\n<!-- pr-reviewer-recommender run: 123.1-->\n" + record):
+        assert run_of(not_named) is None, not_named
+
+
+@pytest.mark.parametrize("identifier, attempt, run", [
+    pytest.param("12345678901", "2", "12345678901.2", id="both"),
+    pytest.param(" 12345678901\n", "1 ", "12345678901.1", id="trimmed"),
+    pytest.param("12345678901", None, None, id="no-attempt"),
+    pytest.param(None, "1", None, id="no-run"),
+    pytest.param("", "1", None, id="an-empty-run"),
+    pytest.param("12a", "1", None, id="not-a-number"),
+    pytest.param("1.2", "3", None, id="a-point-in-it"),
+    pytest.param("12", "\u0661", None, id="a-digit-of-another-script"),
+])
+def test_the_run_is_the_one_github_sets_in_the_job(monkeypatch, identifier, attempt, run):
+    """What `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` say, where both are
+    numbers in ASCII digits; else none."""
+    for var, value in (("GITHUB_RUN_ID", identifier), ("GITHUB_RUN_ATTEMPT", attempt)):
+        if value is None:
+            monkeypatch.delenv(var, raising=False)
+        else:
+            monkeypatch.setenv(var, value)
+    assert action._this_run() == run
+
+
 def test_reason_keeps_the_first_sentence_and_the_status():
     reason = lambda stderr, status=None: action._reason(GhError([], stderr, status))  # noqa: E731
     github = ("gh: Reviews may only be requested from collaborators. One or more of the users "
@@ -474,4 +529,4 @@ def test_readme_shows_what_the_action_renders():
     second = Candidate(name="bob", score=7.4, coupling=0.5)
     second.module_detail = {"java/tsfile": (16, 8.0, 0, 0.0), "java/common": (1, 0.5, 0, 0.0)}
     assert sample == action._render([top, second], ["java/common", "java/tsfile"], CFG,
-                                    _outcome(enabled=False))
+                                    _outcome(enabled=False), run="12345678901.1")
