@@ -80,7 +80,9 @@ asked for on a run whose answer did not confirm it, of someone who has
 reviewed since: the review says they saw the pull request, not that the
 request did not reach them. A later run finds them on the list of requested
 reviewers or among the reviewers — and the place stays theirs — or finds
-neither, and nothing is held for them.
+neither, and nothing is held for them; its RECORD keeps the request as
+unconfirmed all the same, for a later run to settle by what it sees: a review
+given after the last reading of that run would show only then.
 
 A request takes time, and gh waits before it sends a failed one again. So
 once a request was sent, before each reviewer that follows, who has submitted
@@ -225,7 +227,9 @@ class Requests:
     stopped: tuple[str, int, str] | None = None
     # Of the requests an earlier run could not confirm: those no reading of
     # this run has shown so far (`waiting`), and those a reading has — the
-    # place is theirs, confirmed on the record of this run (`seen`).
+    # place is theirs, confirmed on the record of this run (`seen`). None of
+    # `waiting` is in `record`: the record line has them as not confirmed
+    # (`_closing`).
     waiting: list[str] = field(default_factory=list)
     seen: list[str] = field(default_factory=list)
     # Takes in what a later reading shows — who is on the list of requested
@@ -309,6 +313,7 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         print(f"PR #{pr_number}: opened by a bot (@{author}), nothing to recommend")
         return 0
     ref = parse_time(pr["createdAt"])
+    run = _this_run()     # named in every comment this run writes (`RUN_LINE`)
 
     # What the recommendation is made of, besides the files of the pull request
     # (`_read_signals`), is read once the pull request is known to have files:
@@ -364,7 +369,18 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         listed |= now["reviewers"]
         if why := _why_not(now, owner, name, pr_number):
             print(why)
-            return 0
+            if signals is None or not signals.unresolved:
+                return 0
+            # A request of an earlier run that could not be confirmed, which
+            # the readings so far show on the list or among the reviewers: it
+            # landed. Its place stays held should it be taken off before the
+            # pull request is open again — so the comment that says the run
+            # stopped keeps it, as after a request (`_post_stopped`). Nobody
+            # is asked; where nothing was seen, nothing is written.
+            seen = _request_reviewers(owner, name, pr_number, [], reviewed, signals.asked_before, signals.unresolved,
+                                      False, dry_run, budget=cfg.effective_top_n(), listed=listed, reading=pr)
+            what = f"was {now['state']}" if now["state"] != "open" else "was made a draft again"
+            return _post_stopped(owner, name, pr_number, seen, signals.ident, what, signals.earlier, 0, run=run)
         pushed = now["head"] != pr["head"]           # other files may be the pull request's now
         retargeted = now["baseRef"] != pr["baseRef"]  # against another branch: another diff
         advanced = now["baseTip"] != pr["baseTip"]    # the base branch moved: so may the merge base have
@@ -463,7 +479,6 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
         held = (f"No review was requested on this run: the reviewers above were chosen for `{read}`, and the pull "
                 f"request targets `{other}` (see the note above). Add them in the Reviewers box if they fit the "
                 "change.")
-    run = _this_run()     # named in every comment this run writes (`RUN_LINE`)
     outcome = _request_reviewers(owner, name, pr_number, top, reviewed, signals.asked_before, signals.unresolved,
                                  request and not held, dry_run, budget=cfg.effective_top_n(), held=held,
                                  listed=listed, reading=pr)
@@ -546,14 +561,16 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
 def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, ident, what: str,
                   earlier: list[Comment], code: int, ours: list[str] | tuple[str, ...] = (),
                   may_be_up: bool = False, run: str | None = None) -> int:
-    """Post the comment of a run that stopped once it had requested a review:
-    no recommendation, what became of the requests, and the record. Without
-    the record, the next run would not know whom this one asked, and would ask
-    `budget` more. Returns `code`. Where no request of this run holds a place
-    — none was sent, or each was refused — nothing is posted, and the earlier
-    comments keep the record as it was; unless a request an earlier run could
-    not confirm was seen on this run (`seen`): the record then has it as
-    landed, and its place stays held should the request be taken off later.
+    """Post the comment of a run that stopped once it had requested a review
+    — or, before it asked anybody, had seen a request an earlier run could
+    not confirm (`_run`): no recommendation, what became of the requests,
+    and the record. Without the record, the next run would not know whom
+    this one asked, and would ask `budget` more. Returns `code`. Where no
+    request of this run holds a place — none was sent, or each was refused
+    — nothing is posted, and the earlier comments keep the record as it
+    was; unless a request an earlier run could not confirm was seen on this
+    run (`seen`): the record then has it as landed, and its place stays
+    held should the request be taken off later.
 
     `earlier` are this action's comments as listed before anything was
     written; `ours` the texts of this run's recommendation, where it was sent
@@ -616,26 +633,25 @@ def _carry_over(outcome: Requests, late: list[Comment]) -> bool:
     over `late` — comments of an earlier run that show only by then, a copy
     or a try of one listed before (`_post_stopped`) — what their records hold
     that this run's does not. A request one of them has as made holds its
-    place as made, though this run had it as not confirmed: that run saw it
-    land. One it has as not confirmed goes on the record as such, though this
-    run read the pull request for it and found nothing: that run's try may
-    have seen what this run's readings did not — a review given after the
-    last of them, which a record does not tell from a request not confirmed —
-    and the next run holds its place only where it sees the request or a
-    review (`_request_reviewers`). Whether anything was carried over."""
+    place as made, though this run had it as not confirmed, or could not
+    settle it: that run saw it land. One it has as not confirmed, and this
+    run has nothing of, goes on the record as such, with the requests of
+    earlier runs this run could not settle (`waiting`, `_closing`): a later
+    run holds its place only where it sees the request or a review. Whether
+    anything was carried over."""
     carried = False
     for c in late:
         for login in c.record.requested:
             if login not in outcome.record:
                 outcome.record.append(login)
                 carried = True
-            if login in outcome.unresolved:
-                outcome.unresolved.remove(login)
-                carried = True
+            for unsettled in (outcome.unresolved, outcome.waiting):
+                if login in unsettled:
+                    unsettled.remove(login)
+                    carried = True
         for login in c.record.unconfirmed:
-            if login not in outcome.record:
-                outcome.record.append(login)
-                outcome.unresolved.append(login)
+            if login not in outcome.record and login not in outcome.waiting:
+                outcome.waiting.append(login)
                 carried = True
     return carried
 
@@ -1165,7 +1181,8 @@ def _request_reviewers(
         else:
             waiting.append(login)
             print(f"note: an earlier run could not confirm a review request for @{login}; they are neither on the "
-                  "pull request's list of requested reviewers nor among its reviewers, so nothing is held for them")
+                  "pull request's list of requested reviewers nor among its reviewers, so nothing is held for them "
+                  "(the record keeps the request as not confirmed)")
 
     def seen_since():
         """Of `waiting`, those a later reading shows on the list or among the
@@ -1992,16 +2009,22 @@ def _render(
 
 def _closing(outcome: Requests, run: str | None) -> list[str]:
     """The last lines of a comment: the run that writes it, where it is known,
-    and the record."""
+    and the record. The record has the requests of earlier runs that could not
+    be confirmed and that no reading of this run has shown (`waiting`) as not
+    confirmed as well: they hold no place on this run, and a later run holds
+    one only where it sees the request or a review. Left off, the one written
+    over would take them with it, and a review given after this run's last
+    reading would count for nothing."""
     return [*([RUN_HEAD + run + RUN_TAIL] if run else []),
-            _record_line([login for login in outcome.record if login not in outcome.unresolved], outcome.unresolved)]
+            _record_line([login for login in outcome.record if login not in outcome.unresolved],
+                         [*outcome.unresolved, *outcome.waiting])]
 
 
 def _render_stopped(outcome: Requests, ident, what: str, run: str | None = None) -> str:
-    """The comment of a run that stopped once it had requested a review
-    (`_post_stopped`): no recommendation — it was made for the pull request as
-    it was — what became of the requests, and the record; `run` as for
-    `_render`."""
+    """The comment of a run that stopped once it had requested a review, or
+    seen an earlier one (`_post_stopped`): no recommendation — it was made
+    for the pull request as it was — what became of the requests, and the
+    record; `run` as for `_render`."""
     show = ident.display if ident else (lambda login: login)
     # Named without an @: they were told of the request, and a mention would
     # tell them once more.

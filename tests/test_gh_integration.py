@@ -2496,7 +2496,8 @@ def test_action_asks_again_for_one_it_could_not_confirm_when_nothing_is_left_of_
     assert [b["reviewers"][0] for _, b in scenario.calls("POST", "requested_reviewers")] == ([] if dry_run else ["alice"])
     out = capsys.readouterr().out
     assert ("note: an earlier run could not confirm a review request for @alice; they are neither on the pull "
-            "request's list of requested reviewers nor among its reviewers, so nothing is held for them") in out
+            "request's list of requested reviewers nor among its reviewers, so nothing is held for them (the "
+            "record keeps the request as not confirmed)") in out
     if dry_run:
         # the comment this run would have posted, not the one the run before printed
         printed = out.rsplit("--- comment ---\n", 1)[1].split("\n---------------")[0]
@@ -2512,7 +2513,9 @@ def test_action_asks_again_for_one_it_could_not_confirm_when_nothing_is_left_of_
 
 def test_action_leaves_the_place_to_another_when_nothing_is_left_of_a_request_it_could_not_confirm(scenario, monkeypatch):
     """As above, with alice no longer among the top: the place goes to whoever
-    is."""
+    is. The record keeps the request for alice as not confirmed: it holds no
+    place on this run, and a later run holds one only where it sees the
+    request or a review."""
     _could_not_confirm(scenario, monkeypatch)
     _busy_elsewhere(scenario)
     assert action.main() == 0
@@ -2520,7 +2523,7 @@ def test_action_leaves_the_place_to_another_when_nothing_is_left_of_a_request_it
     body = scenario.comments[0]["body"]
     assert "Reviews requested from @carol. Already requested: @BobHu." in body
     assert "Not asked" not in body                              # the second place is carol's now
-    assert body.endswith("\n" + record("bobhu", "carol"))
+    assert body.endswith("\n" + record("bobhu", "carol", unconfirmed=["alice"]))
 
 
 def _gone_between(scenario, login: str, state: str = "") -> None:
@@ -2704,7 +2707,7 @@ def test_action_tells_what_became_of_an_unconfirmed_request_on_a_run_that_asks_n
     """With requests off nobody is asked. What became of the request an earlier
     run could not confirm is read off the pull request all the same, so that
     the record is no older than the pull request: who has reviewed is read for
-    it, and only for it."""
+    it, and only for it. Not seen, it stays on the record as not confirmed."""
     _could_not_confirm(scenario, monkeypatch)
     monkeypatch.setenv("REQUEST_REVIEWERS", "false")
     if landed:
@@ -2714,7 +2717,7 @@ def test_action_tells_what_became_of_an_unconfirmed_request_on_a_run_that_asks_n
     assert len(scenario.calls("GET", "/reviews")) == 1
     body = scenario.comments[0]["body"]
     assert "No review was requested (`request-reviewers: false`)." in body
-    assert body.endswith("\n" + (record("bobhu", "alice") if landed else record("bobhu")))
+    assert body.endswith("\n" + (record("bobhu", "alice") if landed else record("bobhu", unconfirmed=["alice"])))
     assert ("could not confirm a review request" in capsys.readouterr().out) is not landed
 
 
@@ -4911,7 +4914,8 @@ def test_action_does_not_send_a_request_again_to_one_whose_review_the_reading_be
     try again. That reading has the review: the request is not sent again —
     bobhu would be told once more of a pull request they have just reviewed —
     and bobhu's place is held, as of one whose request is not known to have
-    reached them before they reviewed."""
+    reached them before they reviewed. yan stays on the record as not
+    confirmed."""
     scenario.comments = [_old(unconfirmed=["yan"])]
     waited = []
     monkeypatch.setattr(action.time, "sleep", lambda seconds: waited.append("the wait"))
@@ -4928,7 +4932,7 @@ def test_action_does_not_send_a_request_again_to_one_whose_review_the_reading_be
     assert _asked(scenario) == ["alice", "bobhu", "carol"]          # bobhu's one try, and no other
     body = scenario.comments[0]["body"]
     assert "Reviews requested from @alice and @carol. Already reviewed: @BobHu." in body
-    assert body.endswith("\n" + record("alice", "carol", unconfirmed=["bobhu"]))
+    assert body.endswith("\n" + record("alice", "carol", unconfirmed=["bobhu", "yan"]))
     assert ("note: the answer to the review request for @bobhu did not confirm it; they are not on the list of "
             "requested reviewers, but have submitted a review since: it is not sent again") in capsys.readouterr().out
 
@@ -5101,16 +5105,18 @@ def test_action_writes_its_comment_again_with_what_the_reading_before_it_shows_o
     not up; in the wait, yan's request shows — yan on the list, or a review by
     yan, read first while their request is not seen. The reading before the
     edit is sent again has it: the place is yan's, and the edit sent again
-    keeps it on the record. Sent as it was, it would leave yan's place on no
-    record, and the next run could ask top-n more."""
+    has it on the record as made. Sent as it was, the record would have yan
+    as not confirmed, and yan's place would rest on what a later run sees:
+    none, where the request is taken off by then with no review."""
     scenario.comments = [_old(unconfirmed=["yan"])]
     _in_the_first_wait_after_an_edit(scenario, monkeypatch, show)
     scenario.fail_queue.append(("PATCH", 502, 1))
     assert action.main() == 0
     assert _asked(scenario) == ORDER
     sent = [body["body"] for _, body in scenario.calls("PATCH")]
-    assert len(sent) == 2 and sent[0].endswith("\n" + record(*ORDER))
-    assert sent[1] == sent[0][: -len(record(*ORDER))] + record(*ORDER, "yan")
+    first = record(*ORDER, unconfirmed=["yan"])
+    assert len(sent) == 2 and sent[0].endswith("\n" + first)
+    assert sent[1] == sent[0][: -len(first)] + record(*ORDER, "yan")
     assert [c["body"] for c in scenario.comments] == [sent[1]]
     assert (f"note: the reading of PR #{NUMBER} before its comment was sent again shows more of the review requests "
             "than the comment did: it is written as that reading shows them") in capsys.readouterr().out
@@ -5126,8 +5132,8 @@ def test_action_posts_once_with_what_the_reading_before_its_try_again_shows_wher
     record. GitHub carries that one out as well and answers 502: the comment
     looked for is the one with the text sent last, and it is there — not sent
     a third time. The first shows to no look of this run: it is a copy of this
-    run's, with the record as it was, and a later run that writes edits the
-    newest and takes it out."""
+    run's, with the record as it was (yan on it as not confirmed), and a later
+    run that writes edits the newest and takes it out."""
     scenario.comments = [_old(unconfirmed=["yan"])]
     real_route, posts = scenario.route, []
 
@@ -5148,7 +5154,7 @@ def test_action_posts_once_with_what_the_reading_before_its_try_again_shows_wher
     monkeypatch.setattr(action, "_our_comments", lambda *args: [c for c in real(*args) if c.id != 100])
     assert action.main() == 0
     posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
-    assert len(posts) == 2 and len(posted) == 2 and posted[0].endswith("\n" + record(*ORDER))
+    assert len(posts) == 2 and len(posted) == 2 and posted[0].endswith("\n" + record(*ORDER, unconfirmed=["yan"]))
     assert posted[1].endswith("\n" + record(*ORDER, "yan"))
     assert [c["body"] for c in scenario.comments] == posted          # both up, the newer with the record seen last
 
@@ -5208,7 +5214,7 @@ def test_action_edits_to_the_text_sent_last_the_comment_of_a_try_before_it_that_
     listings = _first_try_shows_after_the_second(scenario, monkeypatch)
     assert action.main() == 0
     posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
-    assert len(posted) == 2 and posted[0].endswith("\n" + record(*ORDER))
+    assert len(posted) == 2 and posted[0].endswith("\n" + record(*ORDER, unconfirmed=["yan"]))
     assert posted[1].endswith("\n" + record(*ORDER, "yan"))
     assert [path for path, _ in scenario.calls("PATCH")] == [f"/{SLUG}/issues/comments/55",
                                                              f"/{SLUG}/issues/comments/100"]
@@ -5295,8 +5301,8 @@ def test_action_edits_the_comment_of_a_try_before_it_to_what_the_reading_before_
     """As above, and the earlier run had asked zoe as well, without its being
     confirmed either; zoe is on the list by the look that finds the comment of
     the first try. The reading before that comment is edited shows it: the
-    edit carries zoe's place on the record with yan's, which the text sent
-    last did not have."""
+    edit carries zoe's place on the record with yan's, where the text sent
+    last had zoe as not confirmed."""
     listings = _first_try_shows_after_the_second(scenario, monkeypatch)
     scenario.comments[:] = [_old(unconfirmed=["yan", "zoe"])]
     ours = action._our_comments
@@ -5310,7 +5316,7 @@ def test_action_edits_the_comment_of_a_try_before_it_to_what_the_reading_before_
     monkeypatch.setattr(action, "_our_comments", zoe_by_the_look)
     assert action.main() == 0
     posted = [body["body"] for _, body in scenario.calls("POST", f"/issues/{NUMBER}/comments")]
-    assert len(posted) == 2 and posted[1].endswith("\n" + record(*ORDER, "yan"))
+    assert len(posted) == 2 and posted[1].endswith("\n" + record(*ORDER, "yan", unconfirmed=["zoe"]))
     edited = [body["body"] for _, body in scenario.calls("PATCH")][1:]
     assert len(edited) == 1 and edited[0].endswith("\n" + record(*ORDER, "yan", "zoe"))
     assert [c["body"] for c in scenario.comments] == edited
@@ -5502,7 +5508,7 @@ def test_action_that_asks_nobody_writes_its_comment_again_with_what_the_reading_
     for yan. The answer to the edit of that run's comment is lost, and the edit
     is not up; in the wait, yan shows on the list. The reading before the edit
     is sent again has it: the place is yan's, on the record of the edit sent
-    again, as on a run that asks."""
+    again as made, as on a run that asks; the first had it as not confirmed."""
     monkeypatch.setenv("REQUEST_REVIEWERS", "false")
     scenario.comments = [_old(unconfirmed=["yan"])]
     _in_the_first_wait_after_an_edit(scenario, monkeypatch, _yan_is_listed)
@@ -5510,7 +5516,7 @@ def test_action_that_asks_nobody_writes_its_comment_again_with_what_the_reading_
     assert action.main() == 0
     assert _asked(scenario) == []
     sent = [body["body"] for _, body in scenario.calls("PATCH")]
-    assert len(sent) == 2 and sent[0].endswith("\n" + record())
+    assert len(sent) == 2 and sent[0].endswith("\n" + record(unconfirmed=["yan"]))
     assert [c["body"] for c in scenario.comments] == [sent[1]] and sent[1].endswith("\n" + record("yan"))
 
 
@@ -5921,3 +5927,149 @@ def test_action_takes_a_comment_listed_and_written_to_since_for_another_runs_wha
     assert _issue_writes(scenario) == []
     err = capsys.readouterr().err
     assert "written by another run since this run listed them" in err and NO_RECORD in err
+
+
+# ---------- the seventeenth round: requests not confirmed stay on the record; a stop while the files are scored ----------
+
+def test_action_keeps_on_the_record_of_a_stopped_run_a_request_not_confirmed_that_its_readings_did_not_show(
+        scenario, monkeypatch):
+    """An earlier run asked zed, and yan without its being confirmed; this
+    run sees nothing of yan's request, asks alice, and finds the pull request
+    closed. No comment shows late: the one listed at the start is all there
+    is, and the comment that says this run stopped is written over it. yan
+    reviews once the reviews were read for the last time on this run, ahead
+    of the reading that finds the pull request closed. The record keeps yan's
+    request as not confirmed all the same; the next run, the pull request
+    opened again, sees the review and holds yan's place: with alice's and
+    zed's, the three of `top-n`, and nobody more is asked. Left off the
+    record, yan's place would go to one more."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed", unconfirmed=["yan"])}]
+    real, asked = scenario.route, []
+
+    def route(method, path, body):
+        answer = real(method, path, body)
+        if method == "POST" and "requested_reviewers" in path:
+            asked.append(1)
+        elif method == "GET" and f"/pulls/{NUMBER}/reviews" in path and asked:
+            scenario.route = real                     # read, without the review; given just after
+            scenario.reviews.append({"user": {"login": "yan"}, "state": "COMMENTED"})
+            scenario.pull.update(state="closed")
+        return answer
+
+    scenario.route = route
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"] and scenario.route is real
+    assert [c["body"] for c in scenario.comments] == [
+        _of_run(_stopped("was closed", "`alice`", "zed", "alice", unconfirmed=["yan"]), RUN)]
+
+    scenario.pull.update(state="open")
+    _in_a_job_of_run(monkeypatch, "12345678902.1")
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]                    # zed, alice and yan hold the three places
+    assert scenario.comments[0]["body"].endswith("\n" + record("zed", "alice", "yan"))
+
+
+def test_action_holds_the_place_of_a_request_not_confirmed_that_a_run_asking_nobody_kept_on_its_record(
+        scenario, monkeypatch):
+    """As above, on a run that writes its recommendation. An earlier run asked
+    zed, and yan without its being confirmed; with `request-reviewers: false`,
+    nothing of yan's request is to be seen, and the record keeps it as not
+    confirmed. yan reviews after that run; the next, which asks, sees the
+    review and holds yan's place: with zed's, two of the three of `top-n`, and
+    only alice is asked."""
+    scenario.comments = [_old("zed", unconfirmed=["yan"])]
+    monkeypatch.setenv("REQUEST_REVIEWERS", "false")
+    assert action.main() == 0
+    assert scenario.comments[0]["body"].endswith("\n" + record("zed", unconfirmed=["yan"]))
+
+    scenario.reviews.append({"user": {"login": "yan"}, "state": "COMMENTED"})
+    monkeypatch.delenv("REQUEST_REVIEWERS")
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]
+    assert scenario.comments[0]["body"].endswith("\n" + record("zed", "yan", "alice"))
+
+
+def test_action_carries_over_as_not_confirmed_a_request_it_has_nothing_of_from_a_late_comment_naming_a_listed_run(
+        scenario, monkeypatch, capsys):
+    """A comment that names the run of one listed before shows only once this
+    run lists the comments again to write that it stopped, and has a request
+    as not confirmed that nothing this run listed has: two runs of the action
+    in one attempt of a workflow run name the same run (`RUN_LINE`). The
+    comment that says this run stopped is written over it, with that request
+    on its record as not confirmed: no place is held for it on this run, and
+    a later run holds one where it sees the request or a review."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed")}]
+
+    def a_late_comment_and_closed():
+        scenario.comments.append({**_old(), "id": 56, "body": _named("zed", unconfirmed=["yan"])})
+        scenario.pull.update(state="closed")
+
+    _after_the_first_request(scenario, a_late_comment_and_closed)
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]
+    assert [(c["id"], c["body"]) for c in scenario.comments] == [
+        (56, _of_run(_stopped("was closed", "`alice`", "zed", "alice", unconfirmed=["yan"]), RUN))]
+    assert ("note: a comment of an earlier run that shows only now has on its record what this run's does not: the "
+            "comment that says this run stopped has it too") in capsys.readouterr().out
+
+
+def _stopped_while_scored(what: str, *record_args, **record_kwargs) -> str:
+    """The comment of a run that stopped before it asked anybody, where an
+    earlier run's request was seen."""
+    return "\n".join([MARKER, "", f"No recommendation is made on this run: the pull request {what} while the run "
+                      "was at work on it.", "", record(*record_args, **record_kwargs)])
+
+
+@pytest.mark.parametrize("show", [
+    pytest.param(_yan_is_listed, id="on-the-list"),
+    pytest.param(_yan_reviews, id="a-review"),
+])
+@pytest.mark.parametrize("changed, what", [
+    pytest.param({"state": "closed"}, "was closed", id="closed"),
+    pytest.param({"draft": True}, "was made a draft again", id="a-draft"),
+])
+def test_action_writes_the_record_of_a_run_stopped_while_the_files_are_scored_where_an_earlier_request_shows(
+        scenario, monkeypatch, capsys, changed, what, show):
+    """An earlier run asked zed, and yan without its being confirmed; nothing
+    of yan's request is to be seen at the start. While the files are read,
+    yan's request shows — yan on the list, or a review by yan — and the pull
+    request is closed, or made a draft again. Nobody is asked, and no
+    recommendation is made; the comment that says the run stopped has yan's
+    request as made, as after a request: should it be taken off before the
+    pull request is open again, its place stays held."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed", unconfirmed=["yan"])}]
+
+    def shows_and_stops():
+        scenario.on_files = None
+        show(scenario)
+        scenario.pull.update(changed)
+
+    scenario.on_files = shows_and_stops
+    assert action.main() == 0
+    assert _asked(scenario) == []
+    assert [c["body"] for c in scenario.comments] == [_of_run(_stopped_while_scored(what, "zed", "yan"), RUN)]
+    assert (NOT_OPEN if "state" in changed else A_DRAFT) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("seen", [False, True], ids=["nothing-seen", "seen-on-a-dry-run"])
+def test_action_writes_nothing_for_a_run_stopped_while_the_files_are_scored_where_no_request_is_to_be_written(
+        scenario, monkeypatch, seen):
+    """As above, with nothing of yan's request to be seen — the earlier comment
+    keeps the record as it was — or seen on a dry run, which writes nothing."""
+    scenario.comments = [_old("zed", unconfirmed=["yan"])]
+    if seen:
+        monkeypatch.setenv("DRY_RUN", "true")
+
+    def stops():
+        scenario.on_files = None
+        if seen:
+            _yan_is_listed(scenario)
+        scenario.pull.update(state="closed")
+
+    scenario.on_files = stops
+    assert action.main() == 0
+    assert _no_writes(scenario) == [] and _issue_writes(scenario) == []
+    assert [c["body"] for c in scenario.comments] == [_old("zed", unconfirmed=["yan"])["body"]]
