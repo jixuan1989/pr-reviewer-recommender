@@ -5788,3 +5788,136 @@ def test_action_does_not_write_the_comment_of_a_stopped_run_over_one_written_sin
     assert ("note: a comment of this action was written by another run since this run listed them: the comment that "
             "says this run stopped is not written over it") in err
     assert NO_RECORD in err
+
+
+# ---------- the sixteenth round: what a late comment of an earlier run has on its record ----------
+
+def _named(*logins: str, run: str = "111.1", **kwargs) -> str:
+    """The text of `_old`, as a job of run `run` writes it."""
+    return _of_run(_old(*logins, **kwargs)["body"], run)
+
+
+def test_action_carries_over_into_the_comment_of_a_stopped_run_a_request_a_late_try_has_as_made(
+        scenario, monkeypatch, capsys):
+    """An earlier run asked zed, and yan without its being confirmed; this
+    run lists that comment at the start, sees nothing of yan's request, and
+    holds no place for yan. That run had sent its comment again with yan's
+    request as made — a reading between its tries showed it — and that try
+    shows only once this run, which asked alice and then found the pull
+    request closed, lists the comments again to write that it stopped. The
+    comment that says the run stopped is written over that try, with yan on
+    its record as made: with this run's record alone, yan's place would be
+    given away. The next run, the pull request opened again, honours it: the
+    three places of `top-n` are taken, and nobody more is asked."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed", unconfirmed=["yan"])}]
+
+    def a_late_try_and_closed():
+        scenario.comments.append({**_old(), "id": 56, "body": _named("zed", "yan")})
+        scenario.pull.update(state="closed")
+
+    _after_the_first_request(scenario, a_late_try_and_closed)
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]
+    assert [(c["id"], c["body"]) for c in scenario.comments] == [
+        (56, _of_run(_stopped("was closed", "`alice`", "zed", "alice", "yan"), RUN))]
+    assert ("note: a comment of an earlier run that shows only now has on its record what this run's does not: the "
+            "comment that says this run stopped has it too") in capsys.readouterr().out
+
+    scenario.pull.update(state="open")
+    _in_a_job_of_run(monkeypatch, "12345678902.1")
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]                    # zed, alice and yan hold the three places
+    body = scenario.comments[0]["body"]
+    assert "Not asked, as this action asks at most 3 reviewers per pull request: @BobHu and @carol." in body
+    assert body.endswith("\n" + record("zed", "alice", "yan"))
+
+
+def test_action_carries_over_a_request_a_late_comment_has_as_not_confirmed_for_the_next_run_to_settle(
+        scenario, monkeypatch):
+    """As above, the comment that shows late a copy of the one listed, with
+    yan's request as not confirmed: this run read the pull request for it and
+    found nothing, and the copy is carried over all the same, as not
+    confirmed. A try of that run may have seen what this run's readings did
+    not — yan's review given after the last of them, which a record does not
+    tell from a request not confirmed. Here yan reviews after this run; the
+    next run, the pull request opened again, sees the review and holds yan's
+    place: with alice's and zed's, the three of `top-n`, and nobody more is
+    asked. Left off the record of the comment that says this run stopped, it
+    would have asked one more."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    listed = _named("zed", unconfirmed=["yan"])
+    scenario.comments = [{**_old(), "body": listed}]
+
+    def a_late_copy_and_closed():
+        scenario.comments.append({**_old(), "id": 56, "body": listed})
+        scenario.pull.update(state="closed")
+
+    _after_the_first_request(scenario, a_late_copy_and_closed)
+    assert action.main() == 0
+    [body] = [c["body"] for c in scenario.comments]
+    assert body.endswith("\n" + record("zed", "alice", unconfirmed=["yan"]))
+
+    scenario.reviews.append({"user": {"login": "yan"}, "state": "COMMENTED"})
+    scenario.pull.update(state="open")
+    _in_a_job_of_run(monkeypatch, "12345678902.1")
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]                    # zed, alice and yan hold the three places
+    assert scenario.comments[0]["body"].endswith("\n" + record("zed", "alice", "yan"))
+
+
+def test_action_takes_a_request_of_its_own_it_could_not_confirm_as_made_where_a_late_try_has_it_so(
+        scenario, monkeypatch):
+    """An earlier run asked zed, and bobhu without its being confirmed; this
+    run sees nothing of bobhu's request at the start, asks alice, and asks
+    bobhu itself — no try is carried out or answered: not known to have
+    landed. The pull request is closed then, and a try of the earlier run's
+    comment shows, with bobhu's request as made. The record of the comment
+    that says this run stopped has it as made: whatever became of this run's
+    request, that run's reached bobhu."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    monkeypatch.setattr(action.time, "sleep", lambda seconds: None)
+    scenario.reject_reviewers = {"bobhu": 502}                  # every try for BobHu: not carried out
+    scenario.comments = [{**_old(), "body": _named("zed", unconfirmed=["bobhu"])}]
+    real = scenario.route
+    tries = []
+
+    def route(method, path, body):
+        answer = real(method, path, body)
+        if method == "POST" and "requested_reviewers" in path and body["reviewers"] == ["bobhu"]:
+            tries.append(1)
+            if len(tries) == 3:                                     # the last try for bobhu
+                scenario.comments.append({**_old(), "id": 56, "body": _named("zed", "bobhu")})
+                scenario.pull.update(state="closed")
+        return answer
+
+    scenario.route = route
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice", "bobhu", "bobhu", "bobhu"]
+    [body] = [c["body"] for c in scenario.comments]
+    assert "It is not known whether the review request for `BobHu` reached GitHub (" in body
+    assert body.endswith("\n" + record("zed", "alice", "bobhu"))
+
+
+def test_action_takes_a_comment_listed_and_written_to_since_for_another_runs_whatever_text_it_has_now(
+        scenario, monkeypatch, capsys):
+    """Two comments of an earlier run are listed at the start, with other
+    texts. By the time the comments are listed again to write that this run
+    stopped, the older has the text of the newer: it was written to since it
+    was listed — that its text now is one listed then does not make it what
+    it was. It is taken for another run's, and nothing is written over it;
+    the log names alice."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    older, newer = _named("zed"), _named("zed", "yan")
+    scenario.comments = [{**_old(), "id": 54, "body": older}, {**_old(), "id": 55, "body": newer}]
+
+    def written_to_and_closed():
+        scenario.comments[0]["body"] = newer
+        scenario.pull.update(state="closed")
+
+    _after_the_first_request(scenario, written_to_and_closed)
+    assert action.main() == 0
+    assert [c["body"] for c in scenario.comments] == [newer, newer]
+    assert _issue_writes(scenario) == []
+    err = capsys.readouterr().err
+    assert "written by another run since this run listed them" in err and NO_RECORD in err

@@ -559,17 +559,18 @@ def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, iden
     written; `ours` the texts of this run's recommendation, where it was sent
     and `may_be_up` — its answer did not confirm it; `run` this run
     (`_this_run`), named in the comment. The comments are listed again first.
-    One whose text is none of those listed before and none of this run's was
-    written by another run: the run of a new head, which starts when the head
-    moves. Written over, the recommendation for that head would give way to
-    this stale one, so nothing is written, and the log names those asked. Two
-    kinds are not: a comment new since with the text of one listed before is a
-    copy of it that shows late — the answer to the try that wrote it went
-    astray, and the try after wrote the same — and so is one new since that
-    names the run of one listed before, whatever its text: the readings
-    between that run's tries may have shown more, and the text with them.
-    Each has that run's record, and is written over, as this run's own is
-    where it is up.
+    One listed before whose text is not what it was then, nor one of this
+    run's, was written to since by another run: the run of a new head, which
+    starts when the head moves, edits it in place. Written over, the
+    recommendation for that head would give way to this stale one, so nothing
+    is written, and the log names those asked. So for a comment new since,
+    but for two kinds: one with the text of one listed before is a copy of it
+    that shows late — the answer to the try that wrote it went astray, and
+    the try after wrote the same — and so is one that names the run of one
+    listed before (`RUN_LINE`), whatever its text: the readings between that
+    run's tries may have shown more, and the text with them. Those are
+    written over, as this run's own is where it is up; what their records
+    hold that this run's does not is carried over first (`_carry_over`).
     """
     if outcome.dry_run or not (outcome.requested or outcome.unconfirmed or outcome.reviewed_unsure or outcome.seen):
         return code
@@ -583,20 +584,60 @@ def _post_stopped(owner: str, name: str, pr_number: int, outcome: Requests, iden
     except GhError:
         _name_the_asked(outcome, record)
         raise
-    known = {c.body for c in earlier} | set(ours)
-    listed = {c.id for c in earlier}
+    before = {c.id: c.body for c in earlier}       # each comment listed before, with its text then
     runs = {c.run for c in earlier if c.run}      # the runs that wrote those listed before
-    if any(c.body not in known and (c.id in listed or c.run not in runs) for c in now):
+
+    def another_run(c: Comment) -> bool:
+        if c.body in ours:
+            return False
+        if c.id in before:
+            return c.body != before[c.id]          # written to since it was listed
+        return c.body not in before.values() and c.run not in runs
+
+    if any(another_run(c) for c in now):
         print("note: a comment of this action was written by another run since this run listed them: the comment "
               "that says this run stopped is not written over it", file=sys.stderr)
         _name_the_asked(outcome, record)
         return code
+    if _carry_over(outcome, [c for c in now if c.id not in before and c.body not in ours]):
+        body = _render_stopped(outcome, ident, what, run)
+        print("note: a comment of an earlier run that shows only now has on its record what this run's does not: "
+              f"the comment that says this run stopped has it too\n--- comment ---\n{body}\n---------------")
     try:
         _post_comment(owner, name, pr_number, body, now)
     except GhError as e:
         _name_the_asked(outcome, record if isinstance(e, _Unposted) else _MAYBE_ON_RECORD)
         raise
     return code
+
+
+def _carry_over(outcome: Requests, late: list[Comment]) -> bool:
+    """Into the record of a run that stopped, before its comment is written
+    over `late` — comments of an earlier run that show only by then, a copy
+    or a try of one listed before (`_post_stopped`) — what their records hold
+    that this run's does not. A request one of them has as made holds its
+    place as made, though this run had it as not confirmed: that run saw it
+    land. One it has as not confirmed goes on the record as such, though this
+    run read the pull request for it and found nothing: that run's try may
+    have seen what this run's readings did not — a review given after the
+    last of them, which a record does not tell from a request not confirmed —
+    and the next run holds its place only where it sees the request or a
+    review (`_request_reviewers`). Whether anything was carried over."""
+    carried = False
+    for c in late:
+        for login in c.record.requested:
+            if login not in outcome.record:
+                outcome.record.append(login)
+                carried = True
+            if login in outcome.unresolved:
+                outcome.unresolved.remove(login)
+                carried = True
+        for login in c.record.unconfirmed:
+            if login not in outcome.record:
+                outcome.record.append(login)
+                outcome.unresolved.append(login)
+                carried = True
+    return carried
 
 
 # How a run that ends without its comment leaves those it asked — or may have

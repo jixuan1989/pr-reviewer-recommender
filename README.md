@@ -1016,8 +1016,10 @@ event ("Inputs").
   edit is then the text sent last; after a new comment, the text of any of
   its tries, the newest where more than one shows. A try that landed may
   show only to the look after a later one: it is then the comment of the
-  run, and is edited to the text sent last — posted once more, the comment
-  would be up twice. The others, and one that shows to no look of the run,
+  run, and is edited — posted once more, the comment would be up twice — to
+  the text as the reading before that edit shows it: the text sent last, or
+  one with more of the requests. The others, and one that shows to no look of
+  the run,
   are copies of the comment of the run, with the record as it was, until a
   later run that writes edits the newest and takes them out. Should
   GitHub carry out an edit after one sent later — the answer to the first
@@ -1163,26 +1165,36 @@ event ("Inputs").
   `concurrency` block of the examples, that run waits for this one to end.
   Without it, it may write first: so the comments are listed again before
   that comment is written, and one of this action's that another run wrote
-  since this run listed them — a text that is none of those listed then and
-  none this run wrote — is not written over: the log names those asked
-  instead. Two kinds are not another run's, and are written over, with or
-  without the `concurrency` block: one new since with the text of one listed
-  then, a copy of it that shows late, with its record; and one new since that
-  names the run of one listed then, whatever its text (the line before the
-  record, "What the comment looks like"): a try of that run's comment that
-  shows late — the run sent it again with what a reading in between showed,
-  and the try before the last shows only by then. Its record is that run's.
-  A comment that names no run — written by the action run outside GitHub
-  Actions, or by a version before it named one — is told by its text alone: a
-  late copy of such a comment with another text is taken for another run's,
-  and the places of the run that stopped are on no record, as for a run that
-  failed before its comment; and two such runs at once can write the very
-  same text, and the comment of one is taken for a copy of the other's, and
-  written over. So is a late copy of a run none of whose comments
-  showed to the listing at the start. Without the `concurrency` block, a run
-  whose comment was listed then may be at work still: a comment it posts
-  since is taken for a late try, and written over; one it edited since is
-  not. That is looked at once, before the first try: a try sent again
+  to since this run listed them is not written over: the log names those
+  asked instead. A comment listed then is another run's once its text is not
+  what it was then, nor one this run wrote, whatever it is now. One new since
+  is another run's but for two kinds, which are written over, with or without
+  the `concurrency` block: one with the text of one listed then, a copy of it
+  that shows late; and one that names the run of one listed then, whatever
+  its text (the line before the record, "What the comment looks like"): a try
+  of that run's comment that shows late — the run sent it again with what a
+  reading in between showed, and the try before the last shows only by then.
+  What the records of those hold that the run's own does not is carried over
+  into the comment that says it stopped: a request one has as made holds its
+  place as made; one it has as not confirmed goes on the record as such,
+  though the run read the PR for it and found nothing — that run's try may
+  have seen a review given after the run's last reading, which a record does
+  not tell from a request not confirmed — and the next run holds its place
+  only where it sees the request or a review. Taken for another run's, and
+  not written over,
+  are three more kinds that are not: a late copy, with another text, of a
+  comment that names no run — written by the action run outside GitHub
+  Actions, or by a version before it named one —, told by its text alone; a
+  late try of a run none of whose comments showed to the listing at the
+  start; and a comment listed then that its own run wrote to after that (an
+  edit GitHub carried out late). The places of the run that stopped are then
+  on no record, as for a run that failed before its comment. The other way
+  round, two runs outside GitHub Actions at once can write the very same
+  text, and the comment of one is taken for a copy of the other's, and
+  written over. Without the `concurrency` block, a run whose comment was
+  listed then may be at work still: a comment it posts since is taken for a
+  late try, and written over; one it edits since is not. That is looked at
+  once, before the first try: a try sent again
   after a wait can still write over the other run's comment, and a run of the
   new head that lists the comments before that comment is up and writes after
   it leaves the places of the run that stopped on no record, as for a run that
@@ -1364,7 +1376,10 @@ every job). The text of one run's comment can differ from one try to the next,
 and without that line two runs could write the same text: a run that stops
 goes by it to tell a try of an earlier run's comment that shows late from a
 comment another run wrote since ("Behaviour"). Run outside GitHub Actions, the
-action writes no such line. A request that could not be
+action writes no such line. The line is a hint, not a proof: other workflows
+that write with the same token write as the same account, and two invocations
+of the action in one attempt of a workflow run name the same run. A request
+that could not be
 confirmed is set apart after `; unconfirmed:`, as in
 `<!-- pr-reviewer-recommender requested: alice,bob; unconfirmed: henry -->`: it
 holds a place towards `top-n`, and is not claimed as made ("Behaviour"). One
@@ -1648,7 +1663,8 @@ Not run on GitHub so far:
   confirmed; a try of a new comment that shows only to the look after a
   later one, edited to the text sent last, with the PR read before that edit;
   and the run named in each comment, by which the comment of a stopped run is
-  written over a late try of an earlier run's comment with another text.
+  written over a late try of an earlier run's comment with another text, with
+  what that try has on its record carried over.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by
