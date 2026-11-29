@@ -236,6 +236,10 @@ class Requests:
     # reviewers, who has submitted a review — as the readings of
     # `_request_reviewers` are (`_run`: before the comment is written again).
     observe: Callable[..., None] = field(default=lambda listed=(), reviewers=(): None, repr=False, compare=False)
+    # Settles `waiting` once more against what this run's readings showed,
+    # for requests of earlier runs that come in after them (`_carry_over`):
+    # one seen on the list or among the reviewers goes on the record as made.
+    recheck: Callable[[], None] = field(default=lambda: None, repr=False, compare=False)
 
 
 @dataclass
@@ -376,7 +380,12 @@ def _run(owner: str, name: str, pr_number: int, cfg: Config, dry_run: bool, requ
             # landed. Its place stays held should it be taken off before the
             # pull request is open again — so the comment that says the run
             # stopped keeps it, as after a request (`_post_stopped`). Nobody
-            # is asked; where nothing was seen, nothing is written.
+            # is asked; where nothing was seen, nothing is written. Where
+            # this pass found nobody to recommend, who has submitted a review
+            # was not read on it: it is now, for that request — read on an
+            # earlier pass only, a review would be lost with the reading.
+            if not cands:
+                reviewed = submitted_reviewers(owner, name, pr_number)
             seen = _request_reviewers(owner, name, pr_number, [], reviewed, signals.asked_before, signals.unresolved,
                                       False, dry_run, budget=cfg.effective_top_n(), listed=listed, reading=pr)
             what = f"was {now['state']}" if now["state"] != "open" else "was made a draft again"
@@ -637,7 +646,9 @@ def _carry_over(outcome: Requests, late: list[Comment]) -> bool:
     settle it: that run saw it land. One it has as not confirmed, and this
     run has nothing of, goes on the record as such, with the requests of
     earlier runs this run could not settle (`waiting`, `_closing`): a later
-    run holds its place only where it sees the request or a review. Whether
+    run holds its place only where it sees the request or a review. Where a
+    reading of this run showed it so — they were on the list, or had
+    reviewed — it is made (`recheck`): this run saw it land. Whether
     anything was carried over."""
     carried = False
     for c in late:
@@ -653,6 +664,7 @@ def _carry_over(outcome: Requests, late: list[Comment]) -> bool:
             if login not in outcome.record and login not in outcome.waiting:
                 outcome.waiting.append(login)
                 carried = True
+    outcome.recheck()
     return carried
 
 
@@ -1191,20 +1203,15 @@ def _request_reviewers(
         `budget`. None of `waiting` is on the record before: one asked on
         this run is taken out of it first (what became of that request is
         this run's to say) and put back only where GitHub refused it, which
-        holds no place; and a record names each login once (`_logins`)."""
+        holds no place; and a record names each login once (`_logins`). A
+        refusal on this run settled this run's request only: what the
+        comment says of it is `refused_since`'s."""
         for login in [login for login in waiting if login in on_list or login in reviewed]:
             waiting.remove(login)
             out.record.append(login)
             out.seen.append(login)
             print(f"note: the review request an earlier run could not confirm for @{login} is to be seen on the "
                   "pull request now: their place is held")
-            for refusal in [f for f in out.failed if f[0] == login]:
-                # Refused on this run, which settled this run's request only:
-                # the comment says what is to be seen now, and asks for nobody
-                # to be added by hand who is there.
-                out.failed.remove(refusal)
-                (out.reviewed if login in reviewed else out.already).append(login)
-                print(f"note: the review request for @{login} was refused on this run ({refusal[1]})")
 
     def confirmed_since():
         """Of the requests this run could not confirm, those a later reading
@@ -1226,9 +1233,24 @@ def _request_reviewers(
             print(f"note: @{login}, whose review request this run could not confirm ({reason}), has submitted a "
                   "review since: their place is held")
 
+    def refused_since():
+        """Of the requests GitHub refused on this run, those a later reading
+        shows on the list or among the reviewers: added by hand, or reviewed
+        all the same. The comment says what is to be seen of them, not to add
+        them by hand — added, a reviewer would be told once more of a pull
+        request they have reviewed — and the log keeps the refusal. One whose
+        earlier request shows so is `seen_since`'s first: its place is held."""
+        for login, reason in [(login, reason) for login, reason in out.failed
+                              if login in on_list or login in reviewed]:
+            out.failed.remove((login, reason))
+            (out.reviewed if login in reviewed else out.already).append(login)
+            print(f"note: the review request for @{login} was refused on this run ({reason}); they are to be "
+                  "seen on the pull request now: not to be added by hand")
+
     def reconcile():
         seen_since()
         confirmed_since()
+        refused_since()
 
     def shown(listed=(), reviewers=()):
         """Takes in what a reading showed — who is on the list of requested
@@ -1252,6 +1274,7 @@ def _request_reviewers(
         settle()
 
     out.observe = observe
+    out.recheck = seen_since
     if not enabled:
         return out
 

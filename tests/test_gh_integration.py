@@ -6073,3 +6073,126 @@ def test_action_writes_nothing_for_a_run_stopped_while_the_files_are_scored_wher
     assert action.main() == 0
     assert _no_writes(scenario) == [] and _issue_writes(scenario) == []
     assert [c["body"] for c in scenario.comments] == [_old("zed", unconfirmed=["yan"])["body"]]
+
+
+# ---------- the eighteenth round: what a reading showed, for what comes in later; a refusal, and what shows since ----------
+
+def test_action_takes_as_made_a_request_a_late_comment_has_as_not_confirmed_where_a_reading_of_this_run_saw_it(
+        scenario, monkeypatch):
+    """An earlier run asked zed. yan is on the pull request's list at the
+    first reading of this run, and taken off while the files are read, with
+    no review; nothing this run listed names yan. This run asks alice, and
+    finds the pull request closed; a comment that names the run of the one
+    listed shows only then, with a request for yan not confirmed. The first
+    reading had that request: it is taken as made — its place stays held. The
+    next run, the pull request opened again, with nothing of the request left
+    to see: zed, alice and yan hold the three places of `top-n`, and nobody
+    more is asked."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed")}]
+    scenario.pull["requested_reviewers"].append("yan")
+
+    def taken_off():
+        scenario.on_files = None
+        scenario.pull["requested_reviewers"].remove("yan")
+
+    def a_late_comment_and_closed():
+        scenario.comments.append({**_old(), "id": 56, "body": _named("zed", unconfirmed=["yan"])})
+        scenario.pull.update(state="closed")
+
+    scenario.on_files = taken_off
+    _after_the_first_request(scenario, a_late_comment_and_closed)
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]
+    assert [(c["id"], c["body"]) for c in scenario.comments] == [
+        (56, _of_run(_stopped("was closed", "`alice`", "zed", "alice", "yan"), RUN))]
+
+    scenario.pull.update(state="open")
+    _in_a_job_of_run(monkeypatch, "12345678902.1")
+    assert action.main() == 0
+    assert _asked(scenario) == ["alice"]                    # zed, alice and yan hold the three places
+    assert scenario.comments[0]["body"].endswith("\n" + record("zed", "alice", "yan"))
+
+
+def test_action_writes_the_record_of_a_run_stopped_while_the_files_are_scored_with_a_review_read_on_a_pass_before(
+        scenario, monkeypatch):
+    """An earlier run asked zed, and yan without its being confirmed; yan has
+    reviewed since. The first pass over the files reads the review, and by its
+    end the pull request has a new head; the second lists no files — nobody
+    to recommend, and the reviews not read on it — and finds the pull request
+    closed. Who has submitted a review is read then for the earlier request:
+    the comment that says the run stopped has it as made."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed", unconfirmed=["yan"])}]
+    scenario.reviews.append({"user": {"login": "yan"}, "state": "APPROVED"})
+
+    def pushed():
+        scenario.on_reviews = None
+        scenario.pull.update(head_sha="f" * 40)
+
+    def no_files_and_closed():
+        if scenario.pull.get("head_sha") == "f" * 40:
+            scenario.on_files = None
+            scenario.pull_files = []
+            scenario.pull.update(state="closed")
+
+    scenario.on_reviews, scenario.on_files = pushed, no_files_and_closed
+    assert action.main() == 0
+    assert _asked(scenario) == [] and len(scenario.calls("GET", "/reviews")) == 2
+    assert [c["body"] for c in scenario.comments] == [_of_run(_stopped_while_scored("was closed", "zed", "yan"), RUN)]
+
+
+def test_action_writes_the_record_of_a_run_stopped_while_the_files_are_scored_where_an_earlier_reading_listed_it(
+        scenario, monkeypatch):
+    """An earlier run asked zed, and yan without its being confirmed. yan is on
+    the pull request's list at the first reading of this run; while the files
+    are read, the request is taken off with no review, and the pull request
+    is closed. The reading that finds it closed does not have yan; the first
+    did: the comment that says the run stopped has yan's request as made."""
+    _in_a_job_of_run(monkeypatch, RUN)
+    scenario.comments = [{**_old(), "body": _named("zed", unconfirmed=["yan"])}]
+    scenario.pull["requested_reviewers"].append("yan")
+
+    def taken_off_and_closed():
+        scenario.on_files = None
+        scenario.pull["requested_reviewers"].remove("yan")
+        scenario.pull.update(state="closed")
+
+    scenario.on_files = taken_off_and_closed
+    assert action.main() == 0
+    assert _asked(scenario) == []
+    assert [c["body"] for c in scenario.comments] == [_of_run(_stopped_while_scored("was closed", "zed", "yan"), RUN)]
+
+
+@pytest.mark.parametrize("since, said", [
+    pytest.param(lambda s: s.reviews.append({"user": {"login": "BobHu"}, "state": "COMMENTED"}),
+                 "Already reviewed: @BobHu.", id="a-review"),
+    pytest.param(lambda s: s.pull["requested_reviewers"].append("bobhu"), "Already requested: @BobHu.",
+                 id="added-by-hand"),
+])
+def test_action_does_not_ask_to_add_by_hand_one_refused_whom_a_later_reading_shows(scenario, capsys, since, said):
+    """GitHub refuses the request for bobhu; bobhu then submits a review, or
+    is added by hand, and the reading before the request for carol shows it.
+    The comment says what is to be seen of bobhu, and does not ask for them to
+    be added by hand — added, a reviewer would be told once more of a pull
+    request they have reviewed. The log keeps the refusal; bobhu holds no
+    place on the record."""
+    scenario.reject_reviewers = {"bobhu": 422}
+    real = scenario.route
+
+    def route(method, path, body):
+        answer = real(method, path, body)
+        if method == "POST" and "requested_reviewers" in path and body["reviewers"] == ["bobhu"]:
+            scenario.route = real
+            since(scenario)
+        return answer
+
+    scenario.route = route
+    assert action.main() == 0
+    assert _asked(scenario) == ORDER
+    body = scenario.comments[0]["body"]
+    assert "Could not request" not in body and "Reviews requested from @alice and @carol." in body and said in body
+    assert body.endswith("\n" + record("alice", "carol"))
+    assert ("note: the review request for @bobhu was refused on this run (Reviews may only be requested from "
+            "collaborators. (HTTP 422)); they are to be seen on the pull request now: not to be added by hand") \
+        in capsys.readouterr().out

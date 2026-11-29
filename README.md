@@ -1026,22 +1026,30 @@ event ("Inputs").
   its record all the same, though one that only the reading in between confirmed
   is there as not confirmed, and so is an earlier run's request that only that
   reading showed: should either be taken off by hand with no review, a later run
-  may ask again. Should the recommendation of the run show only after the
-  comments were listed for that comment, both are up — as for a comment that
-  shows late, above — until a later run that writes edits the newest and takes
-  the other out; both end with the record. Where no request of the run holds a
-  place, and it saw none of an earlier run's that could not be confirmed,
-  nothing more is written: a recommendation of the run that went up all the same
-  stays until the next run, with the record as it was before. Not to be read
-  then, the PR is not written to again, and the job fails. A review request is
-  not repeated blind either, on the same lines (the item that begins "A review
-  request is not repeated blind").
-- Reviewers are requested **before** the comment is written, and the comment reports
-  what actually happened. GitHub refuses a request for someone who is not a
-  collaborator of the repository (HTTP 422); the comment then says who could not be
-  requested. Nobody lower in the ranking takes that person's place on the same run,
-  as the recommendations were made before; the person refused is on no record,
-  so a later run may ask others, those who rank into the top `top-n` by then.
+  may ask again. Should GitHub carry the first out later still, after the edit
+  of a later run, the comment has that first text, and the later run's requests
+  are on no record, as for a run that failed before its comment. Should the
+  recommendation of the run show only after the comments were listed for that
+  comment, both are up — as for a comment that shows late, above — until a later
+  run that writes edits the newest and takes the other out; both end with the
+  record. Where no request of the run holds a place, and it saw none of an
+  earlier run's that could not be confirmed, nothing more is written: a
+  recommendation of the run that went up all the same stays until the next run,
+  with the record as it was before. Not to be read then, the PR is not written
+  to again, and the job fails. A review request is not repeated blind either, on
+  the same lines (the item that begins "A review request is not repeated
+  blind").
+- Reviewers are requested **before** the comment is written, and the comment
+  reports what actually happened. GitHub refuses a request for someone who is
+  not a collaborator of the repository (HTTP 422); the comment then says who
+  could not be requested. Nobody lower in the ranking takes that person's place
+  on the same run, as the recommendations were made before; the person refused
+  is on no record, so a later run may ask others, those who rank into the top
+  `top-n` by then. Should a later reading of the run show the person on the PR's
+  list all the same — added by hand — or among those who have reviewed, the
+  comment says that instead (`Already requested`, `Already reviewed`), not to
+  add them by hand: added, a reviewer would be told once more of a PR they have
+  reviewed. The log keeps the refusal.
 - A review request is not repeated blind either. To ask for a reviewer and get no
   answer, or to be told "later": the action reads the PR's list of requested
   reviewers — after the last try as well, once more after a short wait before
@@ -1102,12 +1110,13 @@ event ("Inputs").
   changed — holds its place from then on. A request this run sends the same
   reviewer and GitHub refuses settles that request only: the earlier one may
   show yet, and the comment then says what is to be seen of them, not to add
-  them by hand. Should either list not be readable at such a moment, the job
-  fails before the comment is posted: the comment would have to call the request
-  made or not made without knowing which it was. A run that fails this way has
-  posted no comment, so nothing it asked for is on a record; the log names those
-  it asked for and those whose request it could not confirm, and the next run
-  finds the former on the PR's list, or goes by that list for the latter.
+  them by hand (as for any refusal, previous item). Should either list not be
+  readable at such a moment, the job fails before the comment is posted: the
+  comment would have to call the request made or not made without knowing which
+  it was. A run that fails this way has posted no comment, so nothing it asked
+  for is on a record; the log names those it asked for and those whose request
+  it could not confirm, and the next run finds the former on the PR's list, or
+  goes by that list for the latter.
 - Each reviewer is asked once per PR by this action, and at most `top-n`
   reviewers in all. Passed over, and named in the comment: who is on the PR's
   list of reviewers already, whoever put them there; who has submitted a review
@@ -1183,14 +1192,15 @@ event ("Inputs").
   made; one it has as not confirmed goes on the record as such, as an earlier
   run's request that the run could not settle does ("A review request is not
   repeated blind"), and a later run holds its place only where it sees the
-  request or a review. Taken for another run's, and not written over, are three
-  more kinds that are not: a late copy, with another text, of a comment that
-  names no run — written by the action run outside GitHub Actions, or by a
-  version before it named one —, told by its text alone; a late try of a run
-  none of whose comments showed to the listing at the start; and a comment
-  listed then that its own run wrote to after that (an edit GitHub carried out
-  late). The places of the run that stopped are then on no record, as for a run
-  that failed before its comment. The other way
+  request or a review — or as made, where a reading of the run showed the
+  request or a review: the run saw it land. Taken for another run's, and not
+  written over, are three more kinds that are not: a late copy, with another
+  text, of a comment that names no run — written by the action run outside
+  GitHub Actions, or by a version before it named one —, told by its text alone;
+  a late try of a run none of whose comments showed to the listing at the start;
+  and a comment listed then that its own run wrote to after that (an edit GitHub
+  carried out late). The places of the run that stopped are then on no record,
+  as for a run that failed before its comment. The other way
   round, two runs outside GitHub Actions at once can write the very same
   text, and the comment of one is taken for a copy of the other's, and
   written over. Without the `concurrency` block, a run whose comment was
@@ -1220,15 +1230,16 @@ event ("Inputs").
   the next run has listed the comments, and that run writes its comment over it
   with what it listed. With the `concurrency` block the runs do not overlap, and
   a run ends well only once its edit is confirmed or found: it takes a run that
-  failed so, or a listing older than an edit GitHub confirmed. What only that
-  edit had is lost then: a request it had as made that the text listed had as
-  not confirmed stays on the record as not confirmed, held only where a run sees
-  the request or a review; one the text listed did not have is on no record, as
-  for a run that failed before its comment ("Each reviewer is asked once"): not
-  asked again while on the PR's list or among the reviewers, and its place free
-  for another. Should the comment of this action be gone since it was listed,
-  the action edits an earlier one of its own, and posts a new one only when none
-  is left.
+  failed so, or a listing older than an edit GitHub confirmed. Shown to a look
+  the next run makes after an edit of its own failed, it is written over all the
+  same. What only that edit had is lost then: a request it had as made that the
+  text listed had as not confirmed stays on the record as not confirmed, held
+  only where a run sees the request or a review; one the text listed did not
+  have is on no record, as for a run that failed before its comment ("Each
+  reviewer is asked once"): not asked again while on the PR's list or among the
+  reviewers, and its place free for another. Should the comment of this action
+  be gone since it was listed, the action edits an earlier one of its own, and
+  posts a new one only when none is left.
 - Bots are recognised by their GitHub account type; the account name is only a
   fallback.
 - Drafts get nothing. The action reads the flag from the PR itself, so it does not
@@ -1241,10 +1252,12 @@ event ("Inputs").
   again, by then, nothing is written — but for the comment that says the run
   stopped, where those readings showed a request that an earlier run could not
   confirm: its record has the request as made, as after a stop between requests
-  ("A request takes time"). With a new head by then, the files of that head are
-  read and scored instead, and the same for another base branch or for a move of
-  the base branch's tip — a PR stacked on another, with the one below merged
-  meanwhile, is another diff. Each reading of the PR is one
+  ("A request takes time"). Who has submitted a review is read for it then where
+  the last pass over the files found nobody to recommend, and so did not read
+  it. With a new head by then, the files of that head are read and scored
+  instead, and the same for another base branch or for a move of the base
+  branch's tip — a PR stacked on another, with the one below merged meanwhile,
+  is another diff. Each reading of the PR is one
   request to the API, which answers for the PR and for where the branch it
   targets is at: asked in two requests, the PR would have the time between
   them to change behind a reading that is none the wiser. That is what one
@@ -1682,8 +1695,12 @@ Not run on GitHub so far:
   late try of an earlier run's comment with another text, with what that try has
   on its record carried over; the record keeping as not confirmed an earlier
   run's request that no reading showed, on the comment of a run that stopped as
-  on a recommendation; and the comment of a run that stops once the files are
-  scored, where an earlier run's request was seen.
+  on a recommendation; the comment of a run that stops once the files are
+  scored, where an earlier run's request was seen, with the reviews read then
+  where the last pass did not and the list of every reading; a late comment's
+  request not confirmed taken as made where a reading of the run saw it; and a
+  refused request of one a later reading shows on the list or among the
+  reviewers, not asked to be added by hand.
 - A re-run of the `pull_request_target` job after the PR was made to target
   another branch: what the action does with an event whose base branch is no
   longer the PR's is tested. GitHub's documentation says that a re-run goes by
