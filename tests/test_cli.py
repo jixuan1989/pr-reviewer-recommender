@@ -121,10 +121,13 @@ def test_an_offset_git_does_not_read_as_written_bounds_the_history_where_the_too
     """git does not read an offset with seconds, or with a fraction of a second,
     as Python does, and isoformat() writes an offset as Python read it.
     '2026-11-08T20:30:00+08:00:30' is 12:29:30 UTC: git takes the hours and the
-    minutes of an offset only, so it would start the window, of seven days, at
-    12:30:00, without erin's commit of 15 seconds after the start, and stop the
-    history at 12:30:00, with dave's, of 15 seconds after the date. The date is
-    read into UTC first."""
+    minutes of an offset with seconds, so it would start the window, of seven
+    days, at 12:30:00, without erin's commit of 15 seconds after the start, and
+    stop the history at 12:30:00, with dave's, of 15 seconds after the date.
+    '2026-11-08T11:58:00+00:01:00.125000' is 11:56:59.875 UTC: git would read
+    it as 12:49:00, so the start of the window would fall after erin's commit,
+    and dave's, made after the date, would come in. The date is read into UTC
+    first."""
     _clone(tmp_path)
     _commit(tmp_path / "r", "erin", "e@x", "2026-11-01T12:29:45+00:00")
     _commit(tmp_path / "r", "dave", "d@x", "2026-11-08T12:29:45+00:00")
@@ -132,18 +135,9 @@ def test_an_offset_git_does_not_read_as_written_bounds_the_history_where_the_too
     seven = ("--window-days", "7")
 
     assert names("--before", "2026-11-08T20:30:00+08:00:30", *seven) == ["erin"]
-    # An offset with a fraction of a second, which Python 3.11 and later read:
-    # the date is 11:57 UTC, and git read the text as written as 11:57:00. As
-    # isoformat() writes it, git read 12:49:00; which moment it takes from such
-    # an offset depends on the digits of the fraction.
-    fractional = "2026-11-08T11:58:00.125+00:01:00.125"
-    try:
-        history.parse_time(fractional)
-    except ValueError:                           # the parser of Python 3.10
-        with pytest.raises(ValueError):
-            names("--before", fractional, *seven)
-    else:
-        assert names("--before", fractional, *seven) == ["erin"]
+    # An offset with a fraction of a second, which Python 3.10 reads as well: the
+    # text is the one isoformat() writes, and git would read it as 12:49:00.
+    assert names("--before", "2026-11-08T11:58:00+00:01:00.125000", *seven) == ["erin"]
 
 
 def test_a_time_without_a_zone_bounds_the_history_where_the_tool_reads_it(
