@@ -1417,15 +1417,16 @@ counted from, and a commit made after the date as the tool read it could come
 in: with `--before 2026-11-01` and a window of seven days, one made that day
 at 04:00 UTC, after the midnight the tool read. That was so at `4744686` on
 every version of Python. Since `30f7c9a` the tool gives git the date as it read
-it, the form it has always given the start of the window. Of 42 invocations of
-the tool, with 36 spellings of `--before` (six of them tried with a window of
-seven days and with the default one), on Python 3.11 and 3.13 with the machine
-on UTC and on UTC+8, one gives another result than at `4744686`, the one above;
-against `66eb9cb` there is one more, `--before Z`, which raises `ValueError`
-instead of `IndexError`. On the parser of Python 3.10, tried in the shape of
-3.9's, eight more differ from `66eb9cb`, all with the hour alone, which were
-refused and are read. The action and the two scripts give `git_log` the time of
-the API, or nothing; they are not touched.
+it, the form it has always given the start of the window, and since `5236e5f`
+in UTC, which git reads as it is, to the second (the next paragraph). Of 42
+invocations of the tool, with 36 spellings of `--before` (six of them tried
+with a window of seven days and with the default one), on Python 3.11 and 3.13
+with the machine on UTC and on UTC+8, one gives another result than at
+`4744686`, the one above; against `66eb9cb` there is one more, `--before Z`,
+which raises `ValueError` instead of `IndexError`. On the parser of Python
+3.10, tried in the shape of 3.9's, eight more differ from `66eb9cb`, all with
+the hour alone, which were refused and are read. The action and the two scripts
+give `git_log` the time of the API, or nothing; they are not touched.
 
 The form `isoformat()` writes was not one that git reads alike in every case.
 It writes an offset as Python read it, and git does not read an offset with
