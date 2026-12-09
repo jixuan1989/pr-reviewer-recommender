@@ -92,13 +92,13 @@ def test_git_is_given_the_date_as_the_tool_read_it(tmp_path, capsys, monkeypatch
     it does not read, is that day at the time of the run; a time without a zone
     is by the clock of the machine. Given the text, git would bound the history
     elsewhere than where the tool counts the window from. It is given the date
-    as the tool read it instead."""
+    as the tool read it instead, in UTC and at both ends of the window."""
     _clone(tmp_path)
     given = []
     git_log = history.git_log
 
     def recording(repo, since, before=None):
-        given.append(before)
+        given.append((since, before))
         return git_log(repo, since, before)
 
     monkeypatch.setattr(history, "git_log", recording)
@@ -108,8 +108,40 @@ def test_git_is_given_the_date_as_the_tool_read_it(tmp_path, capsys, monkeypatch
     assert names("--before", "2026-11-08 12:30", "--window-days", "7") == NOBODY
     assert names("--before", "2026-11-08:12Z", "--window-days", "7") == NOBODY
     assert names("--before", "2026-11-08T12:30:00+08:00", "--window-days", "7") == NOBODY
-    assert given == ["2026-11-08T00:00:00+00:00", "2026-11-08T12:30:00+00:00",
-                     "2026-11-08T12:00:00+00:00", "2026-11-08T12:30:00+08:00"]
+    assert names("--before", "2026-11-08T20:30:00+08:00:30", "--window-days", "7") == NOBODY
+    assert given == [("2025-11-08T00:00:00+00:00", "2026-11-08T00:00:00+00:00"),
+                     ("2026-11-01T12:30:00+00:00", "2026-11-08T12:30:00+00:00"),
+                     ("2026-11-01T12:00:00+00:00", "2026-11-08T12:00:00+00:00"),
+                     ("2026-11-01T04:30:00+00:00", "2026-11-08T04:30:00+00:00"),
+                     ("2026-11-01T12:29:30+00:00", "2026-11-08T12:29:30+00:00")]
+
+
+def test_an_offset_git_does_not_read_as_written_bounds_the_history_where_the_tool_reads_it(
+        tmp_path, capsys):
+    """git takes the hours and the minutes of an offset, and neither its seconds
+    nor a fraction of it; Python reads both, and isoformat() writes an offset as
+    it read it. Given that, git would cut both ends of the window late.
+    '2026-11-08T20:30:00+08:00:30' is 12:29:30 UTC: git would start the window,
+    of seven days, at 12:30:00, without erin's commit of 15 seconds after the
+    start, and stop the history at 12:30:00, with dave's, of 15 seconds after
+    the date. The date is read into UTC first."""
+    _clone(tmp_path)
+    _commit(tmp_path / "r", "erin", "e@x", "2026-11-01T12:29:45+00:00")
+    _commit(tmp_path / "r", "dave", "d@x", "2026-11-08T12:29:45+00:00")
+    names = partial(_names, tmp_path, capsys)
+    seven = ("--window-days", "7")
+
+    assert names("--before", "2026-11-08T20:30:00+08:00:30", *seven) == ["erin"]
+    # An offset with a fraction of a second, which Python 3.11 and later read:
+    # the date is 11:57 UTC, and given the text git would put both ends at 12:49.
+    fractional = "2026-11-08T11:58:00.125+00:01:00.125"
+    try:
+        history.parse_time(fractional)
+    except ValueError:                           # the parser of Python 3.10
+        with pytest.raises(ValueError):
+            names("--before", fractional, *seven)
+    else:
+        assert names("--before", fractional, *seven) == ["erin"]
 
 
 def test_a_time_without_a_zone_bounds_the_history_where_the_tool_reads_it(

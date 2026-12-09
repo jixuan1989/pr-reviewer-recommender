@@ -36,7 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--halflife", type=float, default=180.0)
     ap.add_argument("--exclude-author", default=None,
                     help="git author name to leave out (as printed by git log, before ' <email>')")
-    ap.add_argument("--before", default=None, help="ISO date: evaluate with only data before it (backtest)")
+    ap.add_argument("--before", default=None, help=(
+        "ISO date: evaluate with only data before it (backtest). A time without a zone is taken as UTC, "
+        "and a date without a time as its midnight in UTC"))
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -54,7 +56,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config(halflife_days=args.halflife, top_n=args.top, window_days=args.window_days)
 
     if args.before:
-        ref = parse_time(args.before)
+        # In UTC: git is given this date at both ends of the window, in the form
+        # isoformat() writes it, and reads neither seconds nor a fraction of a
+        # second in an offset as Python writes them.
+        ref = parse_time(args.before).astimezone(dt.timezone.utc)
     else:
         ref = dt.datetime.now(tz=dt.timezone.utc)
     mmap = build_module_map(repo)
