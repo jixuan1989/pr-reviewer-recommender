@@ -113,9 +113,9 @@ What the action does in these cases, a successful review request included, is
 covered by tests, most of which drive the real `gh` CLI against a fake API —
 save what GitHub hands it on a re-run: whether the event keeps the base branch
 the PR targeted at first, which the tests take as given, no run has shown
-(`CHANGELOG.md`). The tests have run on macOS only; on Linux, with the bash of a
-GitHub-hosted runner, the lookup step has run on GitHub and no test has. What
-each of the rest rests on, and the dated record of every run: `CHANGELOG.md`.
+(`CHANGELOG.md`). The tests run on macOS and, in the CI of this repository, on
+Linux, on a GitHub-hosted runner. What each of the rest rests on, and the dated
+record of every run of the action on GitHub: `CHANGELOG.md`.
 
 ## Usage as a GitHub Action
 
@@ -1037,6 +1037,8 @@ python3 -m pytest
 - `reviewer_recommender/config.py`, `reviewer_recommender/cli.py` — defaults and the local CLI
 - `scripts/backtest.py`, `scripts/tune.py`, `scripts/gen_codeowners.py` — evaluation and tooling
 - `tests/` — unit tests, and tests that run the real `gh` against a fake GitHub
+- `.github/workflows/ci.yml` — the CI of this repository: the tests on Linux, on
+  every pull request and on every push to `main`
 - `workflow-example.yml` — the workflow file for `pull_request_target`, ready to copy
 - `workflow-example-signal.yml`, `workflow-example-workflow-run.yml` — the same for `workflow_run`
 

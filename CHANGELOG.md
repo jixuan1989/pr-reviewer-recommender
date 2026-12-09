@@ -1329,6 +1329,63 @@ How each of that is covered:
 
 ### Where the tests ran
 
-The tests ran on macOS, with its bash 3.2.57, and on no other system: on
-Linux, with the bash 5 of a GitHub-hosted runner, the lookup step has run in
-the runs above and no test has.
+Until 2026-12-09 the tests ran on macOS, with its bash 3.2.57, and on no other
+system: on Linux, with the bash 5 of a GitHub-hosted runner, the lookup step
+had run in the runs above and no test had. Since that day they also run on
+Linux, in the CI of the repository that develops the action
+(`.github/workflows/ci.yml`): on every push to its `main` and on every pull
+request, in two jobs — with the `python3` of the runner and with Python 3.10,
+the oldest version the repository says it needs — against a fake GitHub on
+localhost, as on the laptop. The runs of that day on the commits that changed
+code or tests, all on Ubuntu 26.04.1 LTS (runner image 20261129.15.1, bash
+5.3.9, jq 1.8.1, gh 2.106.0, git 2.56.1):
+
+| Commit | pytest | Python 3.14.4, the `python3` of the runner | Python 3.10.22 |
+|---|---|---|---|
+| `65bdba4`: the workflow added, the tests as they were | 8.3.5 | 789 passed | 258 failed, 531 passed |
+| `11d8f6a`: the cause below fixed, three tests added | 8.3.5 | 792 passed | 792 passed |
+| `f4ca5be`: pytest 8.4.2 | 8.4.2 | 792 passed | 792 passed |
+| `6a6bcb8`: only a `Z` that ends a time replaced, three tests added | 8.4.2 | 795 passed | 795 passed |
+
+The 258 had one cause, in the action and not in the workflow. git, since 2.45,
+prints the date of a commit made in UTC as ending in `Z`;
+`datetime.fromisoformat` reads no such ending on Python 3.10, and does since
+3.11. `git_log` caught the error and left the commit out, so on Python 3.10 a
+commit dated so dropped out of the history, and nothing in the log said so.
+The commits the tests make carry, as a rule, the zone of the machine, which on
+the runner is UTC. The log of that leg has the action's line
+`history: 0 commits by 0 accounts` 264 times, and that line with no other
+count. The command-line tool's `--before` and the backtest's `clone_head_date`
+raised on such a date instead. Since `11d8f6a` the three read the date through
+`parse_time`, which the dates of the API went through already.
+
+`parse_time` at `4744686` replaced every `Z` of a stamp by `+00:00`, and
+`11d8f6a` gave it the date of the command-line tool's `--before` as well. For a
+time in UTC that is right; for two other forms of `--before` it changed the
+tool, which had read the date itself until then, on Python 3.11 and later and
+on the parser of Python 3.10 alike (the message of `6a6bcb8` names the former
+only). `2026-12-09Z`, refused at `4744686`, was read as the midnight of that
+day in UTC, while git, given the same text, takes that day at the hour of the
+run. `2026-11-08Z09:10:11+00:00`, read at `4744686`, was refused. Since
+`6a6bcb8` `parse_time` replaces only a `Z` that ends a time, and leaves every
+other to the parser. For 22 spellings of `--before`, from the canonical to the
+malformed, the command-line tool gives the output it gave at `4744686`: on
+Python 3.11 and 3.13 all of them; on the parser of Python 3.10, tried in the
+shape of 3.9's, 9 of them, and the other 13 differ by what `11d8f6a` set right
+alone, that a time in UTC — in `--before`, or in the date of a commit of the
+history — is read instead of raised on, and the commit is not left out. The
+backtest and the tuning script read their `--before` through `parse_time` at
+`4744686` already, and from `6a6bcb8` on refuse a day followed by `Z`, which
+was read as the midnight of that day, and read a `Z` between the day and the
+time, which was refused; neither is ISO 8601.
+
+The README and `pyproject.toml` have named Python 3.10 as the oldest version
+since the first commit, and before this workflow no test had run on it. The
+action has run on GitHub with the `python3` of the runner, which on the image
+of these runs is 3.14.
+
+pytest 8.3.5, the version of the runs on the laptop, was kept for the first
+two rows, so that what differed from those runs was the system alone. It
+lists Python 3.12 as the newest version it supports, and the `python3` of the
+runner is 3.14; 8.4.0 is the first release of pytest to support it, and the
+pin has been on 8.4.2 since `f4ca5be`. The runs on the laptop stay on 8.3.5.
