@@ -10,7 +10,7 @@ import pytest
 
 from reviewer_recommender.config import Config, UNASSIGNED
 from reviewer_recommender.deps import build_dep_graph
-from reviewer_recommender.history import ModuleSignal, collect_history, parse_time
+from reviewer_recommender.history import ModuleSignal, collect_history, git_log, parse_time
 from reviewer_recommender.modules import build_module_map
 from reviewer_recommender.score import recommend
 
@@ -233,6 +233,28 @@ def test_collect_history(tmp_path):
     h = collect_history(repo, mmap, CFG, REF)
     assert "alice <a@x>" in h
     assert h["alice <a@x>"].modules["src"].commits == 1
+
+
+def test_history_keeps_a_commit_dated_in_utc_and_one_dated_in_a_zone(tmp_path):
+    """git prints a date in UTC as ending in 'Z'. On Python 3.10 `fromisoformat`
+    reads no such ending, so the date may not go to it as git prints it."""
+    repo = tmp_path / "r"
+    (repo / "src").mkdir(parents=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=alice", "-c", "user.email=a@x",
+           "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q"], check=True, capture_output=True)
+    for message, date in (("c1", "2026-11-01T00:00:00+00:00"), ("c2", "2026-11-02T08:00:00+08:00")):
+        (repo / "src" / f"{message}.py").write_text("x=1\n")
+        subprocess.run([*git, "add", "."], check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-q", "-m", message], check=True, capture_output=True,
+                       env={**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date})
+    mmap = build_module_map(repo)
+    assert collect_history(repo, mmap, CFG, REF)["alice <a@x>"].modules["src"].commits == 2
+    east = dt.timezone(dt.timedelta(hours=8))
+    assert [(author, when) for author, when, _ in git_log(repo, "2026-01-01")] == [
+        ("alice <a@x>", dt.datetime(2026, 11, 2, 8, 0, tzinfo=east)),    # newest first, as git log lists them
+        ("alice <a@x>", dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc)),
+    ]
 
 
 def test_the_same_pr_gets_the_same_recommendation_in_every_process():

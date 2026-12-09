@@ -22,7 +22,13 @@ SEP = "\x1f"
 
 
 def parse_time(stamp: str) -> dt.datetime:
-    """GitHub ISO-8601 timestamp ('2026-11-03T07:04:59Z') -> aware datetime (UTC)."""
+    """ISO-8601 timestamp, as GitHub or git gives it ('2026-11-03T07:04:59Z',
+    '2026-11-03T15:04:59+08:00') -> aware datetime (UTC if it has no zone).
+
+    Every timestamp the package reads goes through here, a commit's among them.
+    The `Z` is replaced first: on Python 3.10 `fromisoformat` reads no such
+    ending, and a commit dated in UTC would be left out of the history.
+    """
     t = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
@@ -74,7 +80,7 @@ def git_log(repo: Path, since: str, before: str | None = None) -> list[tuple[str
             name, email, iso = (p.strip() for p in line.split(SEP))
             author, files = f"{name} <{email}>", []
             try:
-                when = dt.datetime.fromisoformat(iso)
+                when = parse_time(iso)
             except ValueError:
                 when = None
         elif line.strip() and author:

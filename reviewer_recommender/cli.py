@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .config import Config
 from .deps import build_dep_graph
-from .history import collect_history
+from .history import collect_history, parse_time
 from .modules import build_module_map
 from .score import format_table, recommend
 
@@ -54,9 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config(halflife_days=args.halflife, top_n=args.top, window_days=args.window_days)
 
     if args.before:
-        ref = dt.datetime.fromisoformat(args.before)
-        if ref.tzinfo is None:
-            ref = ref.replace(tzinfo=dt.timezone.utc)
+        ref = parse_time(args.before)
     else:
         ref = dt.datetime.now(tz=dt.timezone.utc)
     mmap = build_module_map(repo)

@@ -10,7 +10,7 @@ import pytest
 from fake_github import merged_pr
 
 from reviewer_recommender.config import Config
-from scripts.backtest import identity_window, pick_sample, wilson
+from scripts.backtest import clone_head_date, identity_window, pick_sample, wilson
 
 
 def test_wilson_interval_brackets_the_known_values():
@@ -45,6 +45,13 @@ def test_sample_keeps_reviewed_prs_and_skips_ones_newer_than_the_clone(tmp_path)
     ]
     sample, skipped = pick_sample(prs, Config(), tmp_path)
     assert [p["number"] for p in sample] == [1, 4] and skipped == 1
+
+
+def test_the_head_date_of_a_clone_committed_in_utc(tmp_path):
+    """git prints the date as ending in 'Z', which Python 3.10's `fromisoformat`
+    does not read."""
+    _clone(tmp_path)
+    assert clone_head_date(tmp_path) == dt.datetime(2026, 1, 10, tzinfo=dt.timezone.utc)
 
 
 def test_identity_window_covers_every_prs_signal_window():

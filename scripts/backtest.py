@@ -82,7 +82,7 @@ def clone_head_date(repo: Path) -> dt.datetime:
         ["git", "-C", str(repo), "log", "-1", "--format=%cI"],
         capture_output=True, text=True, encoding="utf-8", check=True,
     ).stdout.strip()
-    return dt.datetime.fromisoformat(out)
+    return parse_time(out)
 
 
 def pick_sample(prs: list[dict], cfg: Config, repo: Path) -> tuple[list[dict], int]:
