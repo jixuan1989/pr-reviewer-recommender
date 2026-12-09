@@ -1336,9 +1336,9 @@ Linux, in the CI of the repository that develops the action
 (`.github/workflows/ci.yml`): on every push to its `main` and on every pull
 request, in two jobs — with the `python3` of the runner and with Python 3.10,
 the oldest version the repository says it needs — against a fake GitHub on
-localhost, as on the laptop. The runs of that day on the commits that changed
-code or tests, all on Ubuntu 26.04.1 LTS (runner image 20261129.15.1, bash
-5.3.9, jq 1.8.1, gh 2.106.0, git 2.56.1):
+localhost, as on the laptop. The runs in the CI of the pull request, on the
+commits that changed code, tests or the workflow, all on Ubuntu 26.04.1 LTS
+(runner image 20261129.15.1, bash 5.3.9, jq 1.8.1, gh 2.106.0, git 2.56.1):
 
 | Commit | pytest | Python 3.14.4, the `python3` of the runner | Python 3.10.22 |
 |---|---|---|---|
@@ -1346,6 +1346,10 @@ code or tests, all on Ubuntu 26.04.1 LTS (runner image 20261129.15.1, bash
 | `11d8f6a`: the cause below fixed, three tests added | 8.3.5 | 792 passed | 792 passed |
 | `f4ca5be`: pytest 8.4.2 | 8.4.2 | 792 passed | 792 passed |
 | `6a6bcb8`: only a `Z` that ends a time replaced, three tests added | 8.4.2 | 795 passed | 795 passed |
+| `30f7c9a`: the hour alone read on Python 3.10, git given the date as the tool read it, two tests added | 8.4.2 | 797 passed | 797 passed |
+
+The commits that changed the documents alone are left out of the table;
+`66eb9cb`, the one between the last two rows, passed 795 on each leg.
 
 The 258 had one cause, in the action and not in the workflow. git, since 2.45,
 prints the date of a commit made in UTC as ending in `Z`;
@@ -1368,16 +1372,56 @@ only). `2026-12-09Z`, refused at `4744686`, was read as the midnight of that
 day in UTC, while git, given the same text, takes that day at the hour of the
 run. `2026-11-08Z09:10:11+00:00`, read at `4744686`, was refused. Since
 `6a6bcb8` `parse_time` replaces only a `Z` that ends a time, and leaves every
-other to the parser. For 22 spellings of `--before`, from the canonical to the
-malformed, the command-line tool gives the output it gave at `4744686`: on
-Python 3.11 and 3.13 all of them; on the parser of Python 3.10, tried in the
-shape of 3.9's, 9 of them, and the other 13 differ by what `11d8f6a` set right
-alone, that a time in UTC — in `--before`, or in the date of a commit of the
-history — is read instead of raised on, and the commit is not left out. The
-backtest and the tuning script read their `--before` through `parse_time` at
-`4744686` already, and from `6a6bcb8` on refuse a day followed by `Z`, which
-was read as the midnight of that day, and read a `Z` between the day and the
-time, which was refused; neither is ISO 8601.
+other to the parser. At `6a6bcb8`, for 22 spellings of `--before`, from the
+canonical to the malformed, the command-line tool named the candidates it named
+at `4744686`, returned what it returned and raised the class it raised — the
+candidate names, the return code and the class of the error were compared, not
+the whole of the output — on Python 3.11 and 3.13 for all of them, and on the
+parser of Python 3.10, tried in the shape of 3.9's, for 9; the other 13 differ
+by what `11d8f6a` set right alone, that a time in UTC — in `--before`, or in
+the date of a commit of the history — is read instead of raised on, and the
+commit is not left out. The backtest and the tuning script read their `--before`
+through `parse_time` at `4744686` already. Of 44 spellings of a timestamp,
+`parse_time` at `6a6bcb8` differs from `4744686` in these, none of them ISO
+8601. On every version it reads a `Z` between the day and the time, which was
+refused, and refuses a day followed by `Z`, which was read as the midnight of
+that day. On Python 3.11 and 3.13 it also refuses a date written without
+dashes, or a week date, followed by `Z` (`20261103Z`, `2026-W45-3Z`), which
+were read. On the parser of Python 3.10, tried in the shape of 3.9's, it also
+refuses a space before the `Z` (`2026-11-03T07:04:59 Z`) and a hyphen between
+the day and the time, which were read.
+
+The gate of `6a6bcb8` asked for a colon, so a time of the hour alone
+(`2026-11-08T12Z`) was left to the parser. Python 3.11 and later read it; on
+Python 3.10 it was refused, by the backtest and the tuning script too, which
+had read it at `4744686`. A stamp that is a lone `Z` reached `stamp[-2]`, an
+`IndexError`, where the action turns only a `ValueError` into an error of its
+own. Since `30f7c9a` a `Z` is replaced when it ends digits that follow a
+character which is neither a digit, the minus before a day nor the `W` of a
+week. Of the 44 spellings, a lone `Z` gives another result than at `6a6bcb8`
+on every version — `ValueError` where `6a6bcb8` raised `IndexError` — and the
+three with the hour alone and a `Z` (`2026-11-03T07Z` is one) give another on
+Python 3.10: they are read again.
+
+The command-line tool read `--before` twice: itself, for the date the window is
+counted back from, and git, for the bound of the history, which was given the
+text. git does not read every form the tool does (git 2.56, on a clone with a
+commit an hour): a day alone (`2026-11-08`), or a day with a time it does not
+read (`2026-11-08:12Z`), is to git that day at the time of the run; a time
+without a zone (`2026-11-08 12:30`) is by the clock of the machine, where the
+tool takes it as UTC. So the history was bounded elsewhere than the window was
+counted from, and a commit made after the date as the tool read it could come
+in: with `--before 2026-11-01` and a window of seven days, one made that day
+at 04:00 UTC, after the midnight the tool read. That was so at `4744686` on
+every version of Python. Since `30f7c9a` the tool gives git the date as it read
+it, the form it has always given the start of the window. Of 42 spellings of
+`--before`, tried on Python 3.11 and 3.13 with the machine on UTC and on UTC+8,
+one gives another result than at `4744686`, the one above; against `66eb9cb`
+there is one more, `--before Z`, which raises `ValueError` instead of
+`IndexError`. On the parser of Python 3.10, tried in the shape of 3.9's, eight
+more differ from `66eb9cb`, all with the hour alone, which were refused and
+are read. The action and the two scripts give `git_log` the time of the API,
+or nothing; they are not touched.
 
 The README and `pyproject.toml` have named Python 3.10 as the oldest version
 since the first commit, and before this workflow no test had run on it. The
