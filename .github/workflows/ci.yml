@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+# Runs the test suite on Linux, on a GitHub-hosted runner: on every push to
+# main and on every pull request. The tests need bash, jq and the gh CLI, which
+# the runner image has, and reach no GitHub but a fake one on localhost.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The checkout needs to read the repository; the tests need nothing of the API,
+# so reading the repository is all the token of the job may do.
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      # One leg failing is no reason to cancel the other.
+      fail-fast: false
+      matrix:
+        # system: the python3 the runner has, which is the one action.yml runs
+        # the action with. 3.10: the oldest version pyproject.toml says the
+        # repository needs.
+        python: ["system", "3.10"]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check out the repository
+        # Both actions are pinned to full commits, as action.yml does.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          # Nothing of the token stays in the checkout.
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python }}
+        if: matrix.python != 'system'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Show what the job runs with
+        # With pipefail, a tool that is missing fails the job here.
+        shell: bash
+        run: |
+          . /etc/os-release
+          echo "$PRETTY_NAME, runner image ${ImageVersion:-unknown}"
+          python3 --version
+          python3 -m pip --version
+          bash --version | head -n 1
+          jq --version
+          gh --version | head -n 1
+          git --version
+      - name: Install pytest
+        # The version the tests are run with locally, so that a difference
+        # is the system's and not pytest's. A venv of its own, so that what
+        # the image has installed does not get in the way.
+        run: |
+          mkdir -p "$RUNNER_TEMP/gh-config"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install "pytest==8.3.5"
+      - name: Run the tests
+        shell: bash
+        env:
+          # As in a local run: a token that is not one and an empty
+          # configuration, so that no gh call can act for anyone. One that
+          # misses the fake GitHub is refused by the real one.
+          GH_TOKEN: dummy-not-a-real-token
+          GH_CONFIG_DIR: ${{ runner.temp }}/gh-config
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider -rs \
+            tests | tee "$RUNNER_TEMP/pytest.log"
+      - name: Make sure every test ran
+        # A test skips itself when a tool it needs is missing. That would
+        # leave the run green with tests left out, so the last line of pytest
+        # has to say that tests passed and nothing else.
+        run: |
+          summary='^[0-9]+ passed(, [0-9]+ warnings?)? in '
+          if ! tail -n 1 "$RUNNER_TEMP/pytest.log" \
+              | grep -Eq "$summary"; then
+            echo "::error::Not every test passed or ran. See the step before."
+            exit 1
+          fi
