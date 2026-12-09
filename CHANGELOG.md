@@ -1349,10 +1349,12 @@ commits that changed code, tests or the workflow, all on Ubuntu 26.04.1 LTS
 | `30f7c9a`: the hour alone read on Python 3.10, git given the date as the tool read it, two tests added | 8.4.2 | 797 passed | 797 passed |
 | `5236e5f`: the date of `--before` read into UTC before git is given it, one test added | 8.4.2 | 798 passed | 798 passed |
 | `5fde84b`: the docstring and a comment of the new test corrected, no test changed | 8.4.2 | 798 passed | 798 passed |
+| `017634c`: the second half of that test asserted on every Python, no test added | 8.4.2 | 798 passed | 798 passed |
 
-The commits that changed the documents alone are left out of the table:
-`66eb9cb` passed 795 on each leg, and `ecba649`, between `30f7c9a` and
-`5236e5f`, 797.
+The commits that changed the documents alone are left out of the table. They
+passed as well, on each leg: `66eb9cb` with 795; `ecba649`, between `30f7c9a`
+and `5236e5f`, with 797; and `412481d` and `e2a0535`, after `5fde84b`, with
+798.
 
 The 258 had one cause, in the action and not in the workflow. git, since 2.45,
 prints the date of a commit made in UTC as ending in `Z`;
@@ -1434,9 +1436,9 @@ seconds, or with a fraction of a second, as Python does (git 2.56, on a
 repository with a commit every 15 seconds). An offset with seconds and no
 fraction it reads by its hours and minutes. `--before 2026-11-08T20:30:00+08:00:30`
 is 12:29:30 UTC, and git read 12:30:00, from the text as written and from what
-`isoformat()` writes of it alike. An offset
-with a fraction of a second, as `isoformat()` writes it with six digits, it
-reads as another moment, which depends on the digits of the fraction:
+`isoformat()` writes of it alike. An offset with a fraction of a second, as
+`isoformat()` writes it with six digits, it reads as another moment, which
+depends on the digits of the fraction:
 `--before 2026-11-08T11:58:00.125+00:01:00.125`, which Python 3.11 and later
 read and Python 3.10 refuses, is 11:57:00 UTC, and git read the text as
 written as 11:57:00; `isoformat()` writes the offset as `+00:01:00.125000`,
@@ -1451,15 +1453,56 @@ offset only. That is so of an offset with seconds, not of one with a fraction
 of a second; the docstring of the new test said the same until `5fde84b`.
 Since `5236e5f` the command-line tool reads `--before` into UTC once and
 gives git both ends of the window with `+00:00`, which it reads as it is, to
-the second. `collect_history` is not touched: the action and the scripts give
-it the time of the API, which is in UTC. The help of `--before` says since
-the same
-commit that a time without a zone is taken as UTC and a date without a time as
-its midnight in UTC. None of the 42 invocations has an offset with seconds or
-with a fraction of a second, so they all give what they gave at `30f7c9a`. Left
-as it is: git leaves out a fraction of a second, so at the start of the window a
-commit made up to a second before it can come in, for `--before` with a
-fraction of a second. That is so at `4744686` as well.
+the second. `collect_history` is not touched: the other callers give it a
+reference in UTC already — the action and the backtest the time at which the
+PR was created, the command-line tool without `--before` and `gen_codeowners.py`
+the time of the run. (The message of `5236e5f` says that the action and the
+scripts give it the time of the API.) The help of `--before` says since the
+same commit that a time without a zone is taken as UTC and a date without a
+time as its midnight in UTC. None of the 42 invocations has an offset with
+seconds or with a fraction of a second, so they all give what they gave at
+`30f7c9a`.
+
+Left as it is: git leaves out a fraction of a second, so at the start of the
+window a commit made up to a second before it can come in. That is so wherever
+the start has one: for `--before` with a fraction of a second, and in the runs
+whose reference is the time of the run — the command-line tool without
+`--before`, and `gen_codeowners.py`. The action and the backtest give the start
+the time at which the PR was created, which has no fraction. That is so at
+`4744686` as well.
+
+The second half of the test of `5236e5f` asserted the candidates only where
+the tool's own parser read an offset with three digits of a fraction, and
+asserted the error where it did not, as on the parser of Python 3.10, tried in
+the shape of 3.9's. A parser that came to refuse the spelling on any version
+would have kept the test green, with git's reading of the date unchecked. Since
+`017634c` the test asserts on every version, with an offset of six digits:
+`--before 2026-11-08T11:58:00+00:01:00.125000` is 11:56:59.875 UTC. The parser
+of Python 3.10 reads it, and git read it as 12:49:00; at `30f7c9a` the answer
+was dave, and erin's commit was left out. A tool whose parser refuses an offset
+with a fraction of a second passes the test as it was until `017634c`, and
+fails it since.
+
+Found in the same review, and not changed; both are so at `4744686`. A fraction
+written after an hour or a minute is read as a fraction of a second:
+`--before 2026-12-09T18.750Z` is 18:45:00 by ISO 8601, and Python 3.9, 3.11 and
+3.13 read it as 18:00:00.750, as do the backtest and the tuning script, which
+read their `--before` through `parse_time` at `4744686` already. The
+command-line tool does so on every version on this branch. At `4744686` it did
+so as well, on every version without the `Z` and on Python 3.11 and later with
+it; with the `Z` it raised on the parser of Python 3.10. That is one error that
+the branch has turned into this reading. There is a second, for the two
+scripts: a `Z` between the day and the time, as in `2026-12-09Z18.750+00:00`,
+raised at `4744686` on every version, and since `6a6bcb8` they read it as
+above. The command-line tool read that spelling at `4744686` already. And git,
+2.56 on the laptop, does not read a bound of a year before 1970, or from 2100,
+as written. On this branch the bound has been changed to UTC by the time git
+is given it, and the year that counts is the one after the change. Of 19 dates
+tried, 15 were taken as the same month and day in 2026, at midnight by the
+clock of the machine. The other 4, written with 12 for the month and 30 or 31
+for the day, were taken as that day in 2012. So the window falls elsewhere.
+The dates the API gives are of neither kind, and the action has no input for a
+date.
 
 The README and `pyproject.toml` have named Python 3.10 as the oldest version
 since the first commit, and before this workflow no test had run on it. The
@@ -1467,7 +1510,12 @@ action has run on GitHub with the `python3` of the runner, which on the image
 of these runs is 3.14.
 
 pytest 8.3.5, the version of the runs on the laptop, was kept for the first
-two rows, so that what differed from those runs was the system alone. It
-lists Python 3.12 as the newest version it supports, and the `python3` of the
-runner is 3.14; 8.4.0 is the first release of pytest to support it, and the
-pin has been on 8.4.2 since `f4ca5be`. The runs on the laptop stay on 8.3.5.
+two rows, so that of the tools pytest alone was the same as in those runs.
+Beside the version of Python — the laptop has 3.11, the runner 3.14 and 3.10 —
+the system differed, and with it the versions of bash, jq, gh and git:
+3.2.57, 1.7.1, 2.88.0 and 2.56.0 on the laptop, and 5.3.9, 1.8.1, 2.106.0 and
+2.56.1 on the runner. The message of `f4ca5be` says that the system alone
+differed. pytest 8.3.5 lists Python 3.12 as the newest version it supports,
+and the `python3` of the runner is 3.14; 8.4.0 is the first release of pytest
+to support it, and the pin has been on 8.4.2 since `f4ca5be`. The runs on the
+laptop stay on 8.3.5.
