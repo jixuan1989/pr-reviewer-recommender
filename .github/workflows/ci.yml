@@ -54,13 +54,13 @@ jobs:
           gh --version | head -n 1
           git --version
       - name: Install pytest
-        # The version the tests are run with locally, so that a difference
-        # is the system's and not pytest's. A venv of its own, so that what
-        # the image has installed does not get in the way.
+        # Pinned, and to 8.4 because it is the first release of pytest to
+        # support Python 3.14, the python3 of the runner. A venv of its own,
+        # so that what the image has installed does not get in the way.
         run: |
           mkdir -p "$RUNNER_TEMP/gh-config"
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install "pytest==8.3.5"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install "pytest==8.4.2"
       - name: Run the tests
         shell: bash
         env:
