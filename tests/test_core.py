@@ -78,13 +78,24 @@ def test_timestamps_with_and_without_zone():
 
 def test_a_z_is_read_as_the_zone_only_after_a_time():
     """git and GitHub end a time in UTC with 'Z'. Between the day and the time
-    'Z' is only the separator, and after a day alone it is no date."""
+    'Z' is only the separator, after a day alone it is no date, and alone it is
+    nothing: each raises ValueError, on Python 3.10 as on the others."""
     noon = dt.datetime(2026, 11, 3, 12, 0, tzinfo=dt.timezone.utc)
     assert parse_time("2026-11-03 12:00Z") == noon
     assert parse_time("2026-11-03T12:00:00.100Z") == noon.replace(microsecond=100_000)
+    # The hour alone. Python 3.10 reads it with the Z replaced only; the parser
+    # of 3.11 and later takes it as it is.
+    assert parse_time("2026-11-03T12Z") == noon
+    assert parse_time("2026-11-03 12Z") == noon
     assert parse_time("2026-11-03Z12:00:00+00:00") == noon
     with pytest.raises(ValueError):
         parse_time("2026-11-03Z")
+    with pytest.raises(ValueError):
+        # A week alone: Python 3.11 and later would read the date once the Z
+        # is gone.
+        parse_time("2026-W45Z")
+    with pytest.raises(ValueError):
+        parse_time("Z")
 
 
 # ---------- scoring ----------

@@ -61,7 +61,10 @@ def main(argv: list[str] | None = None) -> int:
     mod_of = {f: mmap.of(f) for f in files}
     modules = cfg.touched_modules(mod_of.values())
 
-    history = collect_history(repo, mmap, cfg, ref, before=args.before)
+    # git is given the date as the tool read it, not as it was written: it does
+    # not read every form the tool does, and would bound the history elsewhere
+    # than where the tool counts the window from.
+    history = collect_history(repo, mmap, cfg, ref, before=ref.isoformat() if args.before else None)
     dep_adj = build_dep_graph(repo, mmap).adj
     cands = recommend(modules, history, None, cfg, ref, pr_author=args.exclude_author, dep_adj=dep_adj)
 

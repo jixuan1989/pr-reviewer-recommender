@@ -10,6 +10,7 @@ as the commits API does; decay and "last active" use the author date.
 from __future__ import annotations
 
 import datetime as dt
+import re
 import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -20,6 +21,12 @@ from .modules import ModuleMap
 
 SEP = "\x1f"
 
+# The end of a time in UTC: the digits of the time, and before them the
+# character that stands between the date and the time. It is neither a digit,
+# nor the minus before the day of a date, nor the W before a week: of
+# '2026-12-09Z' there is none.
+_TIME_IN_UTC = re.compile(r"[^0-9-W][0-9]+Z$")
+
 
 def parse_time(stamp: str) -> dt.datetime:
     """ISO-8601 timestamp, as GitHub or git gives it ('2026-11-03T07:04:59Z',
@@ -29,11 +36,12 @@ def parse_time(stamp: str) -> dt.datetime:
     Which forms are read is Python's to say: before 3.11 the zone has a colon
     ('+08:00') and a fraction of a second three or six digits.
     """
-    if stamp.endswith("Z") and stamp[-2].isdigit() and ":" in stamp:
+    if stamp.endswith("Z") and _TIME_IN_UTC.search(stamp):
         # A 'Z' after a time is UTC and stands for the offset '+00:00', which
-        # Python 3.10 reads as well. Any other 'Z' is left to the parser, which
-        # takes the same date on every version: between the day and the time
-        # it is the separator, after a day alone it is no date.
+        # Python 3.10 reads as well; the time may be the hour alone. Any other
+        # 'Z' goes to the parser as it is. Between the day and the time it is
+        # the separator there, after a day alone it is no date, and alone it is
+        # nothing, on every version.
         stamp = stamp[:-1] + "+00:00"
     t = dt.datetime.fromisoformat(stamp)
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
