@@ -1347,9 +1347,12 @@ commits that changed code, tests or the workflow, all on Ubuntu 26.04.1 LTS
 | `f4ca5be`: pytest 8.4.2 | 8.4.2 | 792 passed | 792 passed |
 | `6a6bcb8`: only a `Z` that ends a time replaced, three tests added | 8.4.2 | 795 passed | 795 passed |
 | `30f7c9a`: the hour alone read on Python 3.10, git given the date as the tool read it, two tests added | 8.4.2 | 797 passed | 797 passed |
+| `5236e5f`: the date of `--before` read into UTC before git is given it, one test added | 8.4.2 | 798 passed | 798 passed |
+| `5fde84b`: the docstring and a comment of the new test corrected, no test changed | 8.4.2 | 798 passed | 798 passed |
 
-The commits that changed the documents alone are left out of the table;
-`66eb9cb`, the one between the last two rows, passed 795 on each leg.
+The commits that changed the documents alone are left out of the table:
+`66eb9cb` passed 795 on each leg, and `ecba649`, between `30f7c9a` and
+`5236e5f`, 797.
 
 The 258 had one cause, in the action and not in the workflow. git, since 2.45,
 prints the date of a commit made in UTC as ending in `Z`;
@@ -1414,14 +1417,48 @@ counted from, and a commit made after the date as the tool read it could come
 in: with `--before 2026-11-01` and a window of seven days, one made that day
 at 04:00 UTC, after the midnight the tool read. That was so at `4744686` on
 every version of Python. Since `30f7c9a` the tool gives git the date as it read
-it, the form it has always given the start of the window. Of 42 spellings of
-`--before`, tried on Python 3.11 and 3.13 with the machine on UTC and on UTC+8,
-one gives another result than at `4744686`, the one above; against `66eb9cb`
-there is one more, `--before Z`, which raises `ValueError` instead of
-`IndexError`. On the parser of Python 3.10, tried in the shape of 3.9's, eight
-more differ from `66eb9cb`, all with the hour alone, which were refused and
-are read. The action and the two scripts give `git_log` the time of the API,
-or nothing; they are not touched.
+it, the form it has always given the start of the window. Of 42 invocations of
+the tool, with 36 spellings of `--before` (six of them tried with a window of
+seven days and with the default one), on Python 3.11 and 3.13 with the machine
+on UTC and on UTC+8, one gives another result than at `4744686`, the one above;
+against `66eb9cb` there is one more, `--before Z`, which raises `ValueError`
+instead of `IndexError`. On the parser of Python 3.10, tried in the shape of
+3.9's, eight more differ from `66eb9cb`, all with the hour alone, which were
+refused and are read. The action and the two scripts give `git_log` the time of
+the API, or nothing; they are not touched.
+
+The form `isoformat()` writes was not one that git reads alike in every case.
+It writes an offset as Python read it, and git does not read an offset with
+seconds, or with a fraction of a second, as Python does (git 2.56, on a
+repository with a commit every 15 seconds). An offset with seconds and no
+fraction it reads by its hours and minutes. `--before 2026-11-08T20:30:00+08:00:30`
+is 12:29:30 UTC, and git read 12:30:00, from the text as written and from what
+`isoformat()` writes of it alike. An offset
+with a fraction of a second, as `isoformat()` writes it with six digits, it
+reads as another moment, which depends on the digits of the fraction:
+`--before 2026-11-08T11:58:00.125+00:01:00.125`, which Python 3.11 and later
+read and Python 3.10 refuses, is 11:57:00 UTC, and git read the text as
+written as 11:57:00; `isoformat()` writes the offset as `+00:01:00.125000`,
+and given that git read 12:49:00; with `.025000` in place of `.125000`,
+02:49:00. From `30f7c9a` that was so at both ends of the window, and a commit
+made after the date came in: a defect that `30f7c9a` brought in. At `4744686`
+the end of the window was the text as written, which git read as 11:57:00; the
+start of the window was written by `isoformat()` there as well, and read as
+12:49:00. The offset with seconds was read as 12:30:00 at `4744686` as well.
+The message of `5236e5f` says that git takes the hours and the minutes of an
+offset only. That is so of an offset with seconds, not of one with a fraction
+of a second; the docstring of the new test said the same until `5fde84b`.
+Since `5236e5f` the command-line tool reads `--before` into UTC once and
+gives git both ends of the window with `+00:00`, which it reads as it is, to
+the second. `collect_history` is not touched: the action and the scripts give
+it the time of the API, which is in UTC. The help of `--before` says since
+the same
+commit that a time without a zone is taken as UTC and a date without a time as
+its midnight in UTC. None of the 42 invocations has an offset with seconds or
+with a fraction of a second, so they all give what they gave at `30f7c9a`. Left
+as it is: git leaves out a fraction of a second, so at the start of the window a
+commit made up to a second before it can come in, for `--before` with a
+fraction of a second. That is so at `4744686` as well.
 
 The README and `pyproject.toml` have named Python 3.10 as the oldest version
 since the first commit, and before this workflow no test had run on it. The
