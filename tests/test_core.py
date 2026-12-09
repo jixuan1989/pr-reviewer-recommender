@@ -76,6 +76,17 @@ def test_timestamps_with_and_without_zone():
     assert parse_time("2026-11-03T07:04:59").tzinfo == dt.timezone.utc   # bare stamps are UTC
 
 
+def test_a_z_is_read_as_the_zone_only_after_a_time():
+    """git and GitHub end a time in UTC with 'Z'. Between the day and the time
+    'Z' is only the separator, and after a day alone it is no date."""
+    noon = dt.datetime(2026, 11, 3, 12, 0, tzinfo=dt.timezone.utc)
+    assert parse_time("2026-11-03 12:00Z") == noon
+    assert parse_time("2026-11-03T12:00:00.100Z") == noon.replace(microsecond=100_000)
+    assert parse_time("2026-11-03Z12:00:00+00:00") == noon
+    with pytest.raises(ValueError):
+        parse_time("2026-11-03Z")
+
+
 # ---------- scoring ----------
 
 def _hist(author, module, commits, days_ago=10):

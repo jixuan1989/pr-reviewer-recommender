@@ -26,10 +26,16 @@ def parse_time(stamp: str) -> dt.datetime:
     '2026-11-03T15:04:59+08:00') -> aware datetime (UTC if it has no zone).
 
     Every timestamp the package reads goes through here, a commit's among them.
-    The `Z` is replaced first: on Python 3.10 `fromisoformat` reads no such
-    ending, and a commit dated in UTC would be left out of the history.
+    Which forms are read is Python's to say: before 3.11 the zone has a colon
+    ('+08:00') and a fraction of a second three or six digits.
     """
-    t = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if stamp.endswith("Z") and stamp[-2].isdigit() and ":" in stamp:
+        # A 'Z' after a time is UTC and stands for the offset '+00:00', which
+        # Python 3.10 reads as well. Any other 'Z' is left to the parser, which
+        # takes the same date on every version: between the day and the time
+        # it is the separator, after a day alone it is no date.
+        stamp = stamp[:-1] + "+00:00"
+    t = dt.datetime.fromisoformat(stamp)
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
